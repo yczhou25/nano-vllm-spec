@@ -626,10 +626,10 @@ class FakeModel:
         unit at kv_tokens, by the lines through the times (Scheduler.step_time_lines, fitted here as
         a least-squares problem of its own), are the best's to rounding."""
         K = self.num_speculative_tokens
-        # The simulated batches never exceed 8 sequences, the smallest bucket.
-        if scheduler.max_num_seqs > 8 or list(scheduler.step_times) != [8]:
+        # The simulated batches never exceed 8 sequences: one bucket, the largest CUDA graph up to 8.
+        if scheduler.max_num_seqs > 8 or list(scheduler.step_times) != [scheduler.max_num_seqs]:
             raise Violation(f"step times kept for buckets {list(scheduler.step_times)}")
-        table = scheduler.step_times[8]
+        table = scheduler.step_times[scheduler.max_num_seqs]
         if any(index < scheduler.decode_step_index - scheduler.STEP_TIME_MAX_AGE for samples in table for index, _, _ in samples):
             raise Violation(f"step times older than {scheduler.STEP_TIME_MAX_AGE} decode steps kept: {table} at step {scheduler.decode_step_index}")
         untimed = [j for j in range(K + 1) if len(table[j]) < scheduler.MIN_STEP_TIME_SAMPLES]

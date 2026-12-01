@@ -10,6 +10,7 @@ import types
 import pytest
 from engine_sim import make_config
 
+from nanovllm.config import cuda_graph_batch_sizes
 from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
@@ -146,6 +147,9 @@ def test_batch_sizes_share_a_bucket_by_cuda_graph():
     assert scheduler.num_drafts_by_cost(8, 0) == 3    # the same bucket
     assert scheduler.num_drafts_by_cost(9, 0) == 4    # another bucket: nothing timed yet, K first
     assert list(scheduler.step_times) == [8, 16]
+    # max_num_seqs not a multiple of 16: batches 17-20 run the graph of 20; below 8, one bucket.
+    assert [make_scheduler(1, max_num_seqs=20).step_time_bucket(b) for b in (1, 8, 9, 16, 17, 20)] == [8, 8, 16, 16, 20, 20]
+    assert [make_scheduler(1, max_num_seqs=5).step_time_bucket(b) for b in (1, 4, 5)] == [5, 5, 5]
 
 
 def test_probes_still_measure_the_positions_above_the_choice():
@@ -160,6 +164,21 @@ def test_batch_size_rule_still_applies():
     scheduler = make_scheduler(2, disable_by=1)
     assert [decode(scheduler, 4, [10, 11, 12, 13, 14]) for _ in range(4)] == [0] * 4    # nothing timed, but the batch is too large
     assert [len(samples) for samples in scheduler.step_times.get(8, [[]] * (K + 1))] == [4, 0, 0, 0, 0]
+
+
+def test_every_decode_batch_has_a_cuda_graph():
+    # Every batch of up to min(max_num_seqs, 512) sequences runs the smallest captured graph that
+    # holds it, and no graph is larger than the buffers (max_num_seqs rows) it is captured on.
+    runner = ModelRunner.__new__(ModelRunner)
+    for max_num_seqs in list(range(1, 70)) + [100, 255, 256, 257, 500, 511, 512, 513, 600]:
+        runner.graph_bs = cuda_graph_batch_sizes(max_num_seqs)
+        max_bs = min(max_num_seqs, 512)
+        assert runner.graph_bs == sorted(set(runner.graph_bs)) and runner.graph_bs[-1] == max_bs
+        for bs in range(1, max_bs + 1):
+            assert bs <= runner.graph_batch_size(bs) <= max_bs
+    assert cuda_graph_batch_sizes(20) == [1, 2, 4, 8, 16, 20]
+    assert cuda_graph_batch_sizes(1) == [1]
+    assert cuda_graph_batch_sizes(512) == [1, 2, 4, 8] + list(range(16, 513, 16))
 
 
 def test_every_query_length_has_a_cuda_graph():

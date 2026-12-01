@@ -525,7 +525,7 @@ class ModelRunner:
         else:
             bs = context.context_lens.size(0)
             n = input_ids.size(0)    # bs * tokens per sequence
-            graph = graphs[next(x for x in self.graph_bs if x >= bs)]
+            graph = graphs[self.graph_batch_size(bs)]
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:n] = input_ids
             graph_vars["positions"][:n] = positions
@@ -538,6 +538,11 @@ class ModelRunner:
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
             return outputs[:n]
+
+    def graph_batch_size(self, bs: int) -> int:
+        """The captured batch size a decode batch of bs sequences (at most min(max_num_seqs, 512))
+        runs at: the smallest that holds it, its other rows padding."""
+        return next(x for x in self.graph_bs if x >= bs)
 
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         graphs = outputs = None

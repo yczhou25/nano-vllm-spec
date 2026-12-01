@@ -68,7 +68,8 @@ class Scheduler:
         self.kv_slope_by_drafts = self.has_draft_model and not self.has_eagle_head
         # Batch-size buckets for the step times: the CUDA graph sizes (a batch runs the graph of
         # the next size up, so it takes that size's time), the small ones merged.
-        self.step_time_buckets = [size for size in cuda_graph_batch_sizes(config.max_num_seqs) if size >= self.STEP_TIME_SMALL_BATCH]
+        graph_sizes = cuda_graph_batch_sizes(config.max_num_seqs)
+        self.step_time_buckets = [size for size in graph_sizes if size >= self.STEP_TIME_SMALL_BATCH] or graph_sizes[-1:]
         self.step_times: dict[int, list[deque[tuple[int, int, float]]]] = {}    # bucket -> per k: (decode step index, KV tokens, seconds), the last STEP_TIME_WINDOW
         self.decode_step_index = 0    # decode steps scheduled so far (unlike num_decode_steps, never reset): the clock samples age by
         self.proposer = NgramProposer(config.num_speculative_tokens) if config.num_speculative_tokens and not self.has_draft_model else None

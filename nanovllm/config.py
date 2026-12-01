@@ -6,8 +6,12 @@ from transformers import AutoConfig
 
 def cuda_graph_batch_sizes(max_num_seqs: int) -> list[int]:
     """The batch sizes ModelRunner captures decode CUDA graphs for; a batch runs the graph of the
-    smallest one that holds it, so its GPU time is that size's."""
-    return [1, 2, 4, 8] + list(range(16, min(max_num_seqs, 512) + 1, 16))
+    smallest one that holds it, so its GPU time is that size's. They end at the largest decode
+    batch that runs a graph, min(max_num_seqs, 512): with max_num_seqs = 20, batches 17 to 20
+    run a graph of 20 (sizes up to multiples of 16 alone left them none), and with
+    max_num_seqs = 1 one graph is captured, not four."""
+    max_bs = min(max_num_seqs, 512)
+    return [size for size in [1, 2, 4, 8] + list(range(16, max_bs, 16)) if size < max_bs] + [max_bs]
 
 
 @dataclass(slots=True)
