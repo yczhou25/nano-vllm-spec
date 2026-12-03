@@ -878,10 +878,22 @@ CPU 测试（`tests/test_eagle3_head.py`，现在 14 个）：缩放拷贝（带
 
 A40 复测：`cluster/nanovllm-kcost2-a40.sbatch`，和作业 1748113 同样的格子，结果待补。
 
+## n-gram 草稿搬到 GPU，给异步调度用（2026-12-03，第一步）
+
+异步调度下，上一步每条序列接受了几个 token 只有 GPU 知道（`last_token_ids`，−1 补齐），CPU 上的 `NgramProposer` 看不到最新的 1 到 k+1 个 token，要么等上一步落地（vLLM 的做法，等于放弃异步），要么在 GPU 上查。所以到现在 n-gram 和异步调度是互斥的（`Config` 里的 assert），草稿模型版早就合并了。这一步先把查找本身搬到 GPU，结果和 CPU 提议器逐个相等；接进引擎是下一步。
+
+- **`ngram_drafts(history, lengths, K, max_n)`**：每行一条序列。对 n = 1..max_n，列 c 匹配 = c 前面的 n 个 token 等于最后 n 个；每加一个 n 只多比一次（右移一位再比，和前面的结果取 AND），所有 n 一共 max_n 次比较/每 token。取有匹配的最大 n、其中最晚的 c；草稿是 `row[c + j mod (length − c)]`，即匹配之后的 token，碰到结尾就循环重复；没有匹配时 c = length − 1，重复最后一个 token。和 `NgramProposer` 的规则一样。右移补 −1，没有 token 等于它，所以 c ≥ n 不用单独判断。
+- **`NgramHistory`**：每条被调度的序列在 GPU 上占一行。CPU 知道的 token 增量上传（每步只传新的，pinned + non_blocking）；上一步在 GPU 上接受的 token 按序列的 `inflight_row` 从那一步的输出里取出来，写在后面，没拿到的（−1）写进行尾多出的一列废列，所以没有布尔索引，全程不等 GPU。一步里没出现的序列（结束、被抢占、等在飞的那一步）先释放行，所以 max_num_seqs 行就够；回来时重新上传。查找只看到 batch 里最长序列可能到的长度（CPU 知道上界 len + num_inflight），代价跟着上下文走，不跟 max_model_len 走。
+- **代价（估算，没量）**：batch 32、4000 token 上下文、max_n = 4，每步约 50 万次比较、几 MB 的读写，GPU 上是微秒级；eager 下 40 多次 kernel launch，几百 µs 的 CPU 时间，异步时和 GPU 上的上一步重叠，不够再放进 CUDA graph 或 `torch.compile`。要 A40 上量。
+
+**测试。** 5 个单测在 CPU 上跑同一份张量代码：固定的例子；300 组随机序列（词表 1–6，大量重复和平局；行尾补 −1、0 或真 token，验证长度之外的列从来不读）；最长匹配优先、再取最晚；120 步模拟异步引擎（4 行给 6 条序列轮流用，在飞那一步的输出行乱序，还混了一行别的序列的），每步草稿都等于 CPU 提议器在"CPU 上的 token + 在飞的 token"上的结果，行里的内容和空闲行的账也对；不带在飞 token 时只增量上传。变异 20 个全部抓到（原来有两处边界判断是多余的，被变异暴露出来后删掉了）。
+
+**第二步（下一次）**：接进引擎。去掉 `Config` 的互斥 assert；异步 n-gram 的 decode 布局照草稿模型版（位置从 `num_inflight` 算），`input_ids` 的第 1..k 列用 `NgramHistory.drafts` 填；异步时调度器不在 CPU 上提议；TP > 1 时 worker 进程只拿到部分 `token_ids`，先限制 TP = 1 或只在 rank 0 查；每条序列不同 k；模拟器加异步 n-gram 模式。
+
 ## 还没做的
 
 - GPU 上 Qwen3-8B 的吞吐对比：已做（见上）。原文：注意力的 `(B, k+1)` 形状、CUDA graph、编译后的拒绝采样器都只能在 GPU 上验证。A40 作业脚本 `cluster/nanovllm-a40.sbatch` 会跑 GPU 测试（贪心结果和 transformers 对比，同步、异步、投机三种模式），以及吞吐对比：随机 prompt（ngram 基本猜不中，看最坏情况）、代码修改任务（让模型给源文件加 docstring 后原样输出）和开放问答，batch 1/8/32，k=0/2/4。草稿模型的 GPU 测试（0.6B 给自己打草稿，接受率应接近 1）在 `tests/test_model_gpu.py` 的 `draft` 模式里。
-- ngram 版和异步调度合并：要把 ngram 查找搬到 GPU 上（vLLM 的做法是 CPU 上查、但等上一步落地，等于放弃了异步）。草稿模型版已经合并（见上）。
+- ngram 版和异步调度合并：要把 ngram 查找搬到 GPU 上（vLLM 的做法是 CPU 上查、但等上一步落地，等于放弃了异步）。草稿模型版已经合并（见上）。第一步（GPU 上的查找和每条序列的 token 历史）已做（2026-12-03，见上），接进引擎是下一步。
 - k 自适应：按 batch 大小关草稿已做并复测（batch 32 关草稿时 edit ×0.98、chat ×1.00）；按每个草稿位的接受率调 k 已做并同场复测（草稿模型上 edit batch 1 ×3.2、chat batch 32 ×1.19，固定 k=4 只有 ×1.04；n-gram 在 chat batch 32 上从 ×0.74 回到 ×0.99，差距查清是三条 `torch.compile` 守卫，见上）。每条序列一个 k（混合负载需要）已做并在 A40 上量完（见上）：机制对、接受率涨，但哪一格都没赢过 batch 级开关——varlen 丢 CUDA graph，pad 算的行和草稿步数与 batch 用 k_max 一样多，而混合负载里"白算"的位置在读权重为主的 decode 下本来只值两个点；要赢得把 ragged 注意力放进 CUDA graph（按总行数分桶）并让草稿模型只给需要的序列跑需要的步数，还没做。还没做的还有把 batch 大小的阈值按 target 何时算力受限来定（这台 A40 上 8B + 0.6B 用 8 太低），让 K 本身跟着负载走，以及按行数在 varlen 和 pad 之间自动选。
 - 从草稿模型的分布采样草稿（而不是 argmax），按 `min(1, p/q)` 接受：已做并在 A40 上量完（见上）：chat 接受率 0.39 → 0.42，吞吐 batch 8 +2–7%、batch 32 +4–8%，edit 不变，T=0 一个 token 都不变；每步多出的 2 ms 查到是 Inductor 不切分带 argmax 的归约，采样器先改成两级分块归约（e88f54d、62ddc96），三次 A40 作业量下来 `Sampler` 和拒绝采样器快了 15–26%，`DraftSampler` 却纹丝不动——Inductor 对 persistent / looped 的选择控制不了、噪声张量去不掉；`DraftSampler` 和 `Sampler` 在 GPU 上改成手写的 Triton 融合核（`fused_sample`，噪声寄存器内生成、logits 只读一遍），第六次 A40 作业（996212）量到两个采样器的 GPU 时间 207 / 167 → 64 µs、每步差距收窄到 0.6 ms；Philox 改成 `rand4x` 后 kernel 再快 25%（作业 1275031：GPU 49 µs 一次），每步差距 0.4–0.8 ms，占一步的 1%，能逐项对账；这条线到此为止（见复测 6）。
 - EAGLE-3 草稿头：已做并在 A40 上量完（见上，两次作业）。chat batch 32 ×1.36（k=3；加异步 ×1.41）、batch 8 ×1.51、batch 1 ×1.82，edit batch 32 ×1.59、batch 1 ×2.87，混合 ×1.35；chat 上赢 0.6B 草稿模型（×1.07 / ×1.72），edit 上输给它（×3.22），原因是头便宜但接受率低（自回归的隐状态逐位累积误差、32000 的草稿词表）。头和 target 共用 embedding 表的三种情况已做，A40 上量过：RedHatAI 这个头的表是 target 的 × 0.877，属于"自己有表"，没有共享，显存没省下（见上）。缩放拷贝的共享（查表后乘回 0.877）已做并在 A40 上验证（作业 1744764）：KV 块 532 → 563，接受率和吞吐不变（见上）。还可以做的：前缀缓存共享块末位那一位的头 KV。让 k 落到 3 而不是阈值开关的 2：按代价选 k 已做并在 A40 上量过（作业 1748113）：chat batch 32 落在 k=3，比阈值快 6.7%、比固定 k=3 快 1.6%，加异步 ×1.43；edit、混合负载上差最好的固定 k 1–2.6%，原因是不同时刻量的步时间在上下文变长后不可比；步时间按 KV 量拟合成直线已做（2026-11-21），A40 复测待补（见上）。
