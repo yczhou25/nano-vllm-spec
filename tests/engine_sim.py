@@ -25,6 +25,7 @@ import torch
 
 from nanovllm.engine.llm_engine import LLMEngine
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.ngram import NgramHistory, NgramProposer
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.layers.sampler import DraftSampler, RejectionSampler, accepted_token_ids
@@ -77,9 +78,9 @@ def fit_slopes(times, by_drafts):
 
 def make_config(num_blocks, block_size, max_num_seqs, max_num_batched_tokens, eos=EOS, num_speculative_tokens=0, draft_model=False,
                 speculative_disable_by_batch_size=None, speculative_min_acceptance=None, speculative_per_sequence=False, speculative_ragged="pad", eagle=False,
-                speculative_k_by_cost=False):
+                speculative_k_by_cost=False, async_scheduling=False):
     # Config itself requires a model directory and block sizes that are multiples of 256.
-    return types.SimpleNamespace(num_kvcache_blocks=num_blocks, kvcache_block_size=block_size,
+    return types.SimpleNamespace(num_kvcache_blocks=num_blocks, kvcache_block_size=block_size, async_scheduling=async_scheduling,
                                  max_num_seqs=max_num_seqs, max_num_batched_tokens=max_num_batched_tokens, eos=eos,
                                  num_speculative_tokens=num_speculative_tokens, speculative_model="fake" if draft_model or eagle else None,
                                  speculative_method="eagle3" if eagle else "model" if draft_model else None,
@@ -104,20 +105,26 @@ def make_runner(block_size, world_size=1, rank=0, num_speculative_tokens=0):
     runner.draft_logits = runner.draft_log_norms = None
     runner.draft_sampler = DraftSampler()
     runner.graphs = runner.draft_graphs = runner.graph_pool = None    # no CUDA graphs: forward runs eagerly
+    runner.ngram_on_device = False    # n-gram drafts with async scheduling (see make_engine)
+    runner.ngram_history = runner.ngram_inflight = None
     return runner
 
 
 def make_engine(num_blocks, block_size, max_num_seqs, max_num_batched_tokens, async_scheduling=False, num_speculative_tokens=0, draft_model=False,
                 speculative_disable_by_batch_size=None, speculative_min_acceptance=None, speculative_per_sequence=False, speculative_ragged="pad",
                 speculative_sampled_drafts=True, eagle=False, speculative_k_by_cost=False):
-    assert not (async_scheduling and num_speculative_tokens and not (draft_model or eagle))
     engine = LLMEngine.__new__(LLMEngine)
     engine.scheduler = Scheduler(make_config(num_blocks, block_size, max_num_seqs, max_num_batched_tokens,
                                              num_speculative_tokens=num_speculative_tokens, draft_model=draft_model,
                                              speculative_disable_by_batch_size=speculative_disable_by_batch_size,
                                              speculative_min_acceptance=speculative_min_acceptance, speculative_per_sequence=speculative_per_sequence, eagle=eagle,
-                                             speculative_k_by_cost=speculative_k_by_cost))
+                                             speculative_k_by_cost=speculative_k_by_cost, async_scheduling=async_scheduling))
     model = engine.model_runner = FakeModel(engine.scheduler, block_size, num_blocks, num_speculative_tokens=num_speculative_tokens, draft_model=draft_model, eagle=eagle)
+    if async_scheduling and num_speculative_tokens and not (draft_model or eagle):
+        # n-gram drafts looked up by the real NgramHistory, with rows for max_num_seqs sequences as
+        # long as the KV cache allows, plus the in-flight step's tokens.
+        model.runner.ngram_on_device = True
+        model.runner.ngram_history = NgramHistory(max_num_seqs, num_blocks * block_size + 1 + num_speculative_tokens, device=DEVICE)
     engine.model_runner.runner.ragged_mode = speculative_ragged
     engine.model_runner.runner.sampled_drafts = speculative_sampled_drafts
     engine.async_scheduling = async_scheduling
@@ -222,6 +229,11 @@ def prepare(runner, seqs, is_prefill):
     )
     reset_context()
     return meta
+
+
+def ngram_reference(token_ids, num_drafts):
+    """NgramProposer's drafts for these tokens, from a proposer of its own."""
+    return NgramProposer(num_drafts).propose(types.SimpleNamespace(seq_id=0, token_ids=list(token_ids)))
 
 
 class FakeOutput:
@@ -464,6 +476,7 @@ class FakeModel:
         self.results = []               # (is_prefill, batch size, drafts, KV tokens, cost) of every step whose result was read, in order
         self.k_by_cost_choice = None    # (decode step index, k) of the scheduler's last choice by cost
         self.num_decode_after_decode = self.num_recorded_step_times = 0
+        self.num_device_ngram_steps = 0    # decode steps whose n-gram drafts were looked up on the device
 
     def step_cost(self, seqs, is_prefill):
         if is_prefill:
@@ -724,7 +737,8 @@ class FakeModel:
                                 f"after {self.steps_without_probe} steps without a probe")
             self.steps_without_probe = 0 if q - 1 == K else self.steps_without_probe + 1
         n = len(seqs) * q if pad else sum(qs)
-        if len(ids) != n + (ragged and not pad and self.draft_kv is not None) or len(slots) != n:    # a varlen ragged batch with a draft model has a scratch row
+        on_device = self.draft_kv is not None or self.runner.ngram_on_device    # drafts written on the GPU, by the draft layout
+        if len(ids) != n + (ragged and not pad and on_device) or len(slots) != n:    # a varlen ragged batch with drafts written on the GPU has a scratch row
             raise Violation(f"{len(ids)} decode inputs and {len(slots)} slots for {len(seqs)} seqs with {qs} tokens each")
         # A ragged batch in the varlen mode runs the varlen attention: it carries the query and key
         # offsets, and the rejection sampler's layout; a uniform or padded one must not, so that it
@@ -741,7 +755,7 @@ class FakeModel:
                     raise Violation(f"ragged batch offsets cu_seqlens_q={meta['cu_seqlens_q']} cu_seqlens_k={meta['cu_seqlens_k']} max_seqlen_q={meta['max_seqlen_q']} max_seqlen_k={meta['max_seqlen_k']} for {qs} tokens and context {context_lens}")
             if meta["sampler_layout"] != [layout[0].tolist(), layout[2].tolist()]:
                 raise Violation(f"ragged sampler layout {meta['sampler_layout']} for {qs} tokens per sequence")
-            if self.draft_kv is not None and meta["draft_layout"] != [t.tolist() for t in layout]:
+            if on_device and meta["draft_layout"] != [t.tolist() for t in layout]:
                 raise Violation(f"ragged draft layout {meta['draft_layout']} for {qs} tokens per sequence")
             if pad:
                 # The dummy rows write nothing and sit at a valid position.
@@ -806,6 +820,17 @@ class FakeModel:
                     if s != block_tables[i][p // bs] * bs + p % bs or catchup_ids[i][j] != all_token_ids[i][p + shift]:
                         raise Violation(f"seq {seq.seq_id}: catch-up token {catchup_ids[i][j]} at position {p} with slot {s}")
             ids, all_drafts = self._propose(seqs, meta, all_token_ids, [seq_q - 1 for seq_q in qs], starts)
+        elif self.runner.ngram_on_device:
+            # n-gram drafts with async scheduling: the scheduler proposes none on the CPU; the
+            # runner looks them up on the GPU, from every token including the in-flight step's,
+            # and they must be NgramProposer's on those tokens (a fresh one, independent of the
+            # runner's history), the leading ones for a sequence with fewer.
+            if any(seq.draft_token_ids for seq in seqs):
+                raise Violation("n-gram drafts proposed on the CPU with async scheduling")
+            if q > 1:
+                ids = self.runner.propose_ngram(seqs, torch.tensor(ids, dtype=torch.int64, device=DEVICE)).tolist()
+            all_drafts = [ngram_reference(token_ids, K)[:seq_q - 1] for token_ids, seq_q in zip(all_token_ids, qs)]
+            self.num_device_ngram_steps += q > 1
         else:
             all_drafts = [seq.draft_token_ids for seq in seqs]
         truths, targets = [], []

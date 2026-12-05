@@ -44,8 +44,6 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.num_speculative_tokens >= 0
-        assert not (self.async_scheduling and self.num_speculative_tokens and self.speculative_model is None), \
-            "n-gram drafts need the sampled tokens on the CPU; with async scheduling use a draft model (speculative_model)"
         assert self.speculative_disable_by_batch_size is None or (self.num_speculative_tokens and self.speculative_disable_by_batch_size >= 1)
         assert self.speculative_min_acceptance is None or (self.num_speculative_tokens and 0.0 <= self.speculative_min_acceptance <= 1.0)
         assert not self.speculative_per_sequence or self.speculative_min_acceptance is not None, "speculative_per_sequence needs speculative_min_acceptance"

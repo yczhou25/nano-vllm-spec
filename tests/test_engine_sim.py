@@ -22,7 +22,10 @@ MODES = {"sync": (False, 0, False, False, False), "async": (True, 0, False, Fals
          "eagle4_perseq": (False, 4, False, False, True, True, True), "async_eagle4_perseq": (True, 4, False, False, True, True, True),
          "spec4_cost": (False, 4, False, False, False, False, False, True), "draft4_cost": (False, 4, True, False, False, False, False, True),
          "async_draft4_cost": (True, 4, True, False, False, False, False, True), "draft4_adaptive_cost": (False, 4, True, True, False, False, False, True),
-         "eagle4_cost": (False, 4, False, False, False, False, True, True), "async_eagle4_cost": (True, 4, False, False, False, False, True, True)}
+         "eagle4_cost": (False, 4, False, False, False, False, True, True), "async_eagle4_cost": (True, 4, False, False, False, False, True, True),
+         # async n-gram: the drafts are looked up on the device (ModelRunner.propose_ngram, NgramHistory) from the tokens still in flight
+         "async_spec1": (True, 1, False, False, False), "async_spec4": (True, 4, False, False, False), "async_spec4_adaptive": (True, 4, False, True, False),
+         "async_spec4_acc": (True, 4, False, False, True), "async_spec4_perseq": (True, 4, False, False, True, True), "async_spec4_cost": (True, 4, False, False, False, False, False, True)}
 
 
 @pytest.mark.parametrize("mode", MODES)

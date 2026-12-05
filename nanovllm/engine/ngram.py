@@ -79,16 +79,17 @@ class NgramHistory:
     (finished, preempted, or waiting for the step in flight), so max_num_seqs rows suffice, and a
     sequence that comes back uploads its tokens again. Nothing here waits for the GPU: the
     uploads are pinned and non-blocking, and the in-flight tokens a sequence did not get (-1)
-    are written to a scratch column past the width."""
+    are written to a scratch column past the width. Tokens are kept as int32 (max_num_seqs rows
+    of max_model_len: 8 MB at 512 x 4096)."""
 
     def __init__(self, num_rows: int, width: int, device: torch.device | str = "cuda"):
         self.width = width
-        self.tokens = torch.zeros(num_rows, width + 1, dtype=torch.int64, device=device)    # + the scratch column
+        self.tokens = torch.zeros(num_rows, width + 1, dtype=torch.int32, device=device)    # + the scratch column
         self.free = list(range(num_rows - 1, -1, -1))
         self.rows: dict[int, list[int]] = {}    # seq_id -> [row, tokens uploaded]
 
-    def to_device(self, values: list[int]) -> torch.Tensor:
-        tensor = torch.tensor(values, dtype=torch.int64)
+    def to_device(self, values: list[int], dtype: torch.dtype = torch.int64) -> torch.Tensor:
+        tensor = torch.tensor(values, dtype=dtype)
         if self.tokens.is_cuda:
             return tensor.pin_memory().to(self.tokens.device, non_blocking=True)
         return tensor.to(self.tokens.device)
@@ -115,7 +116,7 @@ class NgramHistory:
             state[1] = num_tokens
             rows.append(row)
         if flat:
-            self.tokens.view(-1)[self.to_device(flat)] = self.to_device(values)
+            self.tokens.view(-1)[self.to_device(flat)] = self.to_device(values, self.tokens.dtype)
         lengths = self.to_device([len(seq) for seq in seqs])
         rows = self.to_device(rows)
         if output is not None:
@@ -124,7 +125,7 @@ class NgramHistory:
             inflight = output[inflight_rows.clamp_min(0)]
             got = (inflight >= 0) & (inflight_rows >= 0).unsqueeze(1)
             cols = torch.where(got, lengths.unsqueeze(1) + torch.arange(inflight.size(1), device=inflight.device), self.width)
-            self.tokens.view(-1)[(rows.unsqueeze(1) * stride + cols).view(-1)] = inflight.view(-1)
+            self.tokens.view(-1)[(rows.unsqueeze(1) * stride + cols).view(-1)] = inflight.view(-1).to(self.tokens.dtype)
             lengths = lengths + got.sum(dim=1)
         return rows, lengths
 

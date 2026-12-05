@@ -72,7 +72,10 @@ class Scheduler:
         self.step_time_buckets = [size for size in graph_sizes if size >= self.STEP_TIME_SMALL_BATCH] or graph_sizes[-1:]
         self.step_times: dict[int, list[deque[tuple[int, int, float]]]] = {}    # bucket -> per k: (decode step index, KV tokens, seconds), the last STEP_TIME_WINDOW
         self.decode_step_index = 0    # decode steps scheduled so far (unlike num_decode_steps, never reset): the clock samples age by
-        self.proposer = NgramProposer(config.num_speculative_tokens) if config.num_speculative_tokens and not self.has_draft_model else None
+        # n-gram drafts are looked up on the CPU here, or with async scheduling, where the in-flight
+        # step's tokens are only on the GPU, by the model runner there (ModelRunner.propose_ngram).
+        ngram = config.num_speculative_tokens and not self.has_draft_model
+        self.proposer = NgramProposer(config.num_speculative_tokens) if ngram and not config.async_scheduling else None
         self.reset_stats()
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()

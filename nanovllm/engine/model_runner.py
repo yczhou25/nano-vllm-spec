@@ -6,6 +6,7 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config, cuda_graph_batch_sizes
+from nanovllm.engine.ngram import NgramHistory
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.models.eagle3 import Eagle3Head
@@ -54,6 +55,11 @@ class ModelRunner:
         self.graphs = None            # CUDA graphs by decode batch size, once captured (see capture_cudagraph)
         self.draft_graphs = None
         self.graph_pool = None
+        # n-gram drafts with async scheduling: the newest tokens are only on the GPU, so the lookup
+        # runs there (see propose_ngram), on rank 0, which keeps every sequence's tokens on the GPU.
+        self.ngram_on_device = bool(config.async_scheduling and self.num_speculative_tokens and config.speculative_model is None)
+        self.ngram_history = None
+        self.ngram_inflight = None    # (the in-flight step's output, each sequence's row in it), for the lookup
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         try:
@@ -82,6 +88,8 @@ class ModelRunner:
             # while it was "cuda" is compiled again at the first real request.
             self.warmup_model()
             self.warmup_samplers()
+            if self.ngram_on_device and rank == 0:    # before the KV cache takes what is left
+                self.ngram_history = NgramHistory(config.max_num_seqs, config.max_model_len + 1 + self.num_speculative_tokens)
             self.allocate_kv_cache()
             if not self.enforce_eager:
                 self.capture_cudagraph()
@@ -108,7 +116,7 @@ class ModelRunner:
         # next engine in the same process (the GPU tests build one per mode) sizes its KV cache
         # from the memory in use and the allocator's peak, and a leftover engine takes its share.
         for name in ("graphs", "draft_graphs", "graph_pool", "graph_vars", "draft_graph_vars",
-                     "kv_cache", "draft_kv_cache", "model", "draft_model"):
+                     "kv_cache", "draft_kv_cache", "model", "draft_model", "ngram_history", "ngram_inflight"):
             if hasattr(self, name):
                 delattr(self, name)
         torch.cuda.synchronize()
@@ -327,7 +335,7 @@ class ModelRunner:
 
     def prepare_decode(self, seqs: list[Sequence]):
         self.draft_layout = self.sampler_layout = None
-        if self.draft_model is not None:
+        if self.draft_model is not None or self.ngram_on_device:
             return self.prepare_decode_with_draft_model(seqs)
         input_ids = []
         inflight_rows = []
@@ -391,10 +399,12 @@ class ModelRunner:
         set_context(False, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_lens, block_tables)
 
     def prepare_decode_with_draft_model(self, seqs: list[Sequence]):
-        """Decode inputs for speculative decoding with a draft model, computed on the GPU: with
-        async scheduling the number of tokens the in-flight step added, and so every position, is
-        only known there. In a step with drafts also prepares the draft model's catch-up inputs
-        (see propose): the tokens its KV cache lacks, many after steps without drafts."""
+        """Decode inputs for speculative decoding with a draft model, or with n-gram drafts and
+        async scheduling, computed on the GPU: with async scheduling the number of tokens the
+        in-flight step added, and so every position, is only known there. In a step with drafts
+        also prepares the draft model's catch-up inputs (see propose): the tokens its KV cache
+        lacks, many after steps without drafts; or for n-gram drafts, where the in-flight step's
+        tokens are (see propose_ngram)."""
         num_drafts = [seq.num_scheduled_tokens - 1 for seq in seqs]    # per sequence: up to num_speculative_tokens, 0 for a large batch
         k = max(num_drafts)    # drafts in this step; with speculative_per_sequence some sequences have fewer (a ragged batch)
         block_size = self.block_size
@@ -439,8 +449,10 @@ class ModelRunner:
             positions = (num_tokens - 1).unsqueeze(1) + torch.minimum(cols, num_drafts_tensor.unsqueeze(1))
             slot_mapping = (block_tables.gather(1, positions // block_size) * block_size + positions % block_size).to(torch.int32)
             input_ids = torch.cat([last_token.unsqueeze(1), torch.zeros_like(positions[:, 1:])], dim=1)
-        self.draft_inputs = None
-        if k:
+        self.draft_inputs = self.ngram_inflight = None
+        if k and self.ngram_on_device:
+            self.ngram_inflight = (self.last_token_ids, inflight_rows) if output is not None else (None, None)
+        elif k:
             # Before drafting, the draft model catches up on the tokens its KV cache lacks: the
             # newest one, the last draft of a fully accepted step, and everything sampled in steps
             # without drafts (see Scheduler.postprocess). It scores the last m tokens of every
@@ -620,6 +632,25 @@ class ModelRunner:
         restore_context(context)
         return input_ids
 
+    @torch.inference_mode()
+    def propose_ngram(self, seqs: list[Sequence], input_ids: torch.Tensor) -> torch.Tensor:
+        """Write n-gram drafts into the draft columns of input_ids (laid out by
+        prepare_decode_with_draft_model): the drafts NgramProposer would propose from every token
+        of the sequence, those of the in-flight step included, looked up on the GPU (NgramHistory)
+        on rank 0 and broadcast. A sequence with fewer drafts than the step (a ragged batch) takes
+        the leading ones; the rest go to its dummy rows or the scratch row, as a draft model's do."""
+        _, write_index, _ = self.draft_layout
+        k = write_index.size(1)
+        if self.rank == 0:
+            output, inflight_rows = self.ngram_inflight
+            drafts = self.ngram_history.drafts(seqs, k, output=output, inflight_rows=inflight_rows).to(input_ids.dtype)
+        else:    # the workers' sequences hold only their last tokens (Sequence.__getstate__)
+            drafts = torch.empty(len(seqs), k, dtype=input_ids.dtype, device=input_ids.device)
+        if self.world_size > 1:
+            dist.broadcast(drafts, 0)
+        input_ids[write_index] = drafts
+        return input_ids
+
     def decode_logits(self, seqs: list[Sequence], is_prefill: bool, temperatures: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, int]:
         """The step's inputs, drafts included, its logits, and its number of drafts (the most any
         sequence has: with speculative_per_sequence a batch can be ragged, see ragged_layout)."""
@@ -628,6 +659,8 @@ class ModelRunner:
         self.draft_logits = self.draft_log_norms = None
         if self.draft_model is not None and k:
             input_ids = self.propose(input_ids, positions, temperatures)
+        elif self.ngram_on_device and k:
+            input_ids = self.propose_ngram(seqs, input_ids)
         n = input_ids.size(0) if get_context().cu_seqlens_q is None else sum(seq.num_scheduled_tokens for seq in seqs)    # a varlen ragged batch's inputs end with a scratch row
         logits = self.run_model(input_ids[:n], positions[:n], is_prefill)
         if self.draft_model is not None and is_prefill:    # fills the draft KV cache

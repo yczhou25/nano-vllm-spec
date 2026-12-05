@@ -45,6 +45,8 @@ ENGINE_OPTIONS = {
     "spec": {"num_speculative_tokens": 4},
     "draft": {"num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL},
     "async_draft": {"async_scheduling": True, "num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL},
+    # n-gram drafts with async scheduling: looked up on the GPU (ModelRunner.propose_ngram).
+    "async_spec": {"async_scheduling": True, "num_speculative_tokens": 4},
     # Drafts only while at most 2 sequences run: the 4 questions decode without them, the 2 documents with them.
     "draft_adaptive": {"num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL, "speculative_disable_by_batch_size": 2},
     "draft_greedy_drafts": {"num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL, "speculative_sampled_drafts": False},

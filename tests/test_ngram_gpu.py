@@ -104,3 +104,59 @@ def test_without_tokens_in_flight():
     seq.num_tokens = len(seq.token_ids)
     assert history.drafts([seq], 2).tolist() == [cpu_drafts(seq.token_ids, 2)]
     assert history.rows[seq.seq_id][1] == 7    # uploaded incrementally
+
+
+def test_an_async_engine_drafts_on_the_device():
+    """The engine simulation (engine_sim) with async scheduling and n-gram drafts: every step's
+    drafts are checked there against NgramProposer on all of the sequence's tokens, those still in
+    flight included; here, that the drafts were looked up on the device, accepted where the outputs
+    repeat, and the outputs are the reference's."""
+    from engine_sim import make_engine, reference, run_engine
+
+    from nanovllm.sampling_params import SamplingParams
+
+    Sequence.block_size = 4
+    engine = make_engine(num_blocks=96, block_size=4, max_num_seqs=3, max_num_batched_tokens=10 ** 6, async_scheduling=True, num_speculative_tokens=4)
+    assert engine.scheduler.proposer is None    # nothing proposed on the CPU
+    prompts = [[2, 5, 7, 5, 7, 9], [4, 1, 1, 3], [6, 8, 6, 8, 6], [3, 9, 9, 1, 2]]    # even first tokens: periodic outputs (see engine_sim.next_token)
+    requests = [(0, prompt, SamplingParams(max_tokens=60, ignore_eos=True)) for prompt in prompts]
+    outputs = run_engine(engine, requests)
+    assert outputs == {i: reference(prompt, sp) for i, (_, prompt, sp) in enumerate(requests)}
+    model = engine.model_runner
+    assert model.num_device_ngram_steps > 10
+    assert engine.scheduler.num_accepted_tokens > 50
+    history = model.runner.ngram_history
+    assert len(history.rows) <= 3 and len(history.rows) + len(history.free) == 3    # rows of finished sequences are freed by the next lookup
+
+
+def test_a_decode_step_scores_the_drafts_looked_up_on_the_device():
+    """ModelRunner.decode_logits with async scheduling and n-gram drafts: the inputs the model
+    scores hold each sequence's newest token (still in flight) and the drafts NgramProposer
+    proposes from all of its tokens."""
+    from engine_sim import make_runner
+
+    from nanovllm.utils.context import reset_context
+
+    K = 3
+    runner = make_runner(block_size=4, num_speculative_tokens=K)
+    runner.ngram_on_device = True
+    runner.ngram_history = NgramHistory(num_rows=2, width=32, device="cpu")
+    known = [[1, 2, 3, 1, 2], [5, 6, 5, 6]]
+    inflight = [[3], [5, 6]]    # the in-flight step's accepted tokens, at rows 1 and 0 of its output
+    runner.last_token_ids = torch.tensor([[5, 6, -1, -1], [3, -1, -1, -1]])
+    seqs = []
+    for i, tokens in enumerate(known):
+        seq = seq_with(tokens, num_inflight=1 + K)    # the most the in-flight step may add
+        seq.inflight_row = 1 - i
+        seq.num_scheduled_tokens = 1 + K
+        seq.num_cached_tokens = len(tokens) - 1
+        seq.block_table = [3 * i, 3 * i + 1, 3 * i + 2]
+        seqs.append(seq)
+    scored = []
+    runner.run_model = lambda input_ids, positions, is_prefill: scored.append(input_ids.tolist()) or torch.zeros(input_ids.size(0), 8)
+    _, _, k = runner.decode_logits(seqs, False)
+    reset_context()
+    assert k == K
+    full = [tokens + more for tokens, more in zip(known, inflight)]
+    assert scored == [[token for row in full for token in [row[-1]] + cpu_drafts(row, K)]]
+    assert full[0][-1:] + cpu_drafts(full[0], K) == [3, 1, 2, 3]
