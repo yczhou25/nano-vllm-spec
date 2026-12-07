@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--speculative-disable-by-batch-size", type=int, default=None, help="decode without drafts while more sequences than this are running")
     parser.add_argument("--speculative-min-acceptance", type=float, default=None, help="propose only the leading draft positions whose measured acceptance rate reaches this (down to none)")
     parser.add_argument("--probe-interval", type=int, default=None, help="with --speculative-min-acceptance or --speculative-k-by-cost: decode steps between two full-K probes (default Scheduler.PROBE_INTERVAL)")
+    parser.add_argument("--probe-interval-max", type=int, default=None, help="with --speculative-k-by-cost: the longest interval between two probes, which doubles from --probe-interval while the choice stays (default Scheduler.PROBE_INTERVAL_MAX; equal to --probe-interval: no backing off)")
     parser.add_argument("--speculative-per-sequence", action="store_true", help="with --speculative-min-acceptance: a number of drafts per sequence, from its own acceptance rates")
     parser.add_argument("--speculative-k-by-cost", action="store_true", help="instead of --speculative-min-acceptance: each step proposes the number of drafts with the most expected tokens per second (measured acceptance rates over measured step times)")
     parser.add_argument("--speculative-ragged", choices=["varlen", "pad"], default="pad", help="how a batch with different numbers of drafts runs: varlen attention without CUDA graphs, or padded to the most drafts with the fixed-width kernel and the graphs")
@@ -75,6 +76,8 @@ def main():
     scheduler = llm.scheduler
     if args.probe_interval is not None:
         scheduler.PROBE_INTERVAL = args.probe_interval
+    if args.probe_interval_max is not None:
+        scheduler.PROBE_INTERVAL_MAX = args.probe_interval_max
     if args.profile:
         from torch.profiler import ProfilerActivity, profile
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
@@ -104,7 +107,7 @@ def main():
     acc_pos = ",".join(f"{a / p:.2f}" if p else "-" for p, a in zip(scheduler.num_proposed_by_position[1:], scheduler.num_accepted_by_position[1:]))
     k_steps = ",".join(map(str, scheduler.num_steps_by_k))
     steps = max(scheduler.num_decode_steps, 1)
-    print(f"workload={args.workload} drafter={drafter} k={args.num_speculative_tokens} async={int(args.async_scheduling)} disable_by={args.speculative_disable_by_batch_size} min_acc={args.speculative_min_acceptance} k_by_cost={int(args.speculative_k_by_cost)} probe={scheduler.PROBE_INTERVAL} per_seq={int(args.speculative_per_sequence)} ragged_mode={args.speculative_ragged} batch={args.batch_size} T={args.temperature} sampled_drafts={int(not args.greedy_drafts)} "
+    print(f"workload={args.workload} drafter={drafter} k={args.num_speculative_tokens} async={int(args.async_scheduling)} disable_by={args.speculative_disable_by_batch_size} min_acc={args.speculative_min_acceptance} k_by_cost={int(args.speculative_k_by_cost)} probe={scheduler.PROBE_INTERVAL} probe_max={scheduler.PROBE_INTERVAL_MAX} per_seq={int(args.speculative_per_sequence)} ragged_mode={args.speculative_ragged} batch={args.batch_size} T={args.temperature} sampled_drafts={int(not args.greedy_drafts)} "
           f"tokens={num_tokens} time={t:.2f}s throughput={num_tokens / t:.1f}tok/s acceptance={acceptance:.3f} acc_pos={acc_pos} k_steps={k_steps} "
           f"ragged={scheduler.num_ragged_steps / steps:.2f} capped={scheduler.num_capped_steps / steps:.2f}")
     if scheduler.k_by_cost:

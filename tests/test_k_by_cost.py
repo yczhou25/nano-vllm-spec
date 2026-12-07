@@ -154,10 +154,34 @@ def test_batch_sizes_share_a_bucket_by_cuda_graph():
 
 def test_probes_still_measure_the_positions_above_the_choice():
     scheduler = make_scheduler(1, probe=3)
+    scheduler.PROBE_INTERVAL_MAX = 3    # no backing off (see the next test)
     scheduler.acceptance[1:] = [1.0, 1.0, 0.0, 0.0]
     step_ms = [10, 12, 14, 16, 18]    # tokens per ms: 1/10, 2/12, 3/14 (best), 3/16, 3/18
     fill(scheduler, 1, step_ms)
     assert [decode(scheduler, 2, step_ms) for _ in range(8)] == [2, 2, 2, K, 2, 2, 2, K]
+
+
+def test_probes_back_off_while_the_choice_stays_and_start_over_when_it_moves():
+    scheduler = make_scheduler(1, probe=2)
+    scheduler.PROBE_INTERVAL_MAX = 8
+    scheduler.acceptance[1:] = [1.0, 1.0, 0.0, 0.0]
+    step_ms = [10, 12, 14, 16, 18]
+    fill(scheduler, 1, step_ms)
+    # Each probe leaves k = 2 chosen: 2, 4, 8 and then 8 steps between two probes.
+    ks = [decode(scheduler, 2, step_ms) for _ in range(30)]
+    assert [i for i, k in enumerate(ks) if k == K] == [2, 7, 16, 25]
+    assert scheduler.probe_interval() == 8
+    # Drafts now accepted up to position 3, which pays: k = 3 is a new choice, the interval is 2 again
+    # (the step after it probes: 5 steps without one by then), then doubles as before.
+    scheduler.acceptance[3] = 1.0
+    ks = [decode(scheduler, 3, step_ms) for _ in range(16)]
+    assert ks == [3, K, 3, 3, 3, 3, K] + [3] * 8 + [K]
+    # Threshold mode keeps its interval: only a choice by cost backs off.
+    scheduler.k_by_cost = False
+    scheduler.speculative_min_acceptance = 0.5
+    scheduler.num_probe_doublings = 0
+    ks = [decode(scheduler, 3, step_ms) for _ in range(9)]
+    assert ks == [3, 3, K] * 3
 
 
 def test_batch_size_rule_still_applies():

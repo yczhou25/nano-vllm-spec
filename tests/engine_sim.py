@@ -475,6 +475,8 @@ class FakeModel:
         self.num_decode_costs = 0
         self.results = []               # (is_prefill, batch size, drafts, KV tokens, cost) of every step whose result was read, in order
         self.k_by_cost_choice = None    # (decode step index, k) of the scheduler's last choice by cost
+        self.cost_probe_interval = None  # by cost: steps without a probe before the next one (PROBE_INTERVAL at first)
+        self.last_cost_choice = None     # ... and the choice of the last step scheduled by cost
         self.num_decode_after_decode = self.num_recorded_step_times = 0
         self.num_device_ngram_steps = 0    # decode steps whose n-gram drafts were looked up on the device
 
@@ -708,18 +710,27 @@ class FakeModel:
             # Adaptive k by cost: a step not capped by the batch-size rule nor probing proposes the
             # largest number of drafts with too few step times in its batch's bucket, or else the one
             # with the most expected tokens per time unit, computed here from the scheduler's tables
-            # (as they were when it scheduled this step, the stale times already dropped).
+            # (as they were when it scheduled this step, the stale times already dropped). The
+            # interval between probes (counted here independently) doubles with each probe, up to
+            # PROBE_INTERVAL_MAX, and starts over whenever a step is scheduled with a new choice.
+            base = scheduler.PROBE_INTERVAL
+            if self.cost_probe_interval is None:
+                self.cost_probe_interval = base
             if capped:
                 expected = 0
-            elif self.steps_without_probe >= scheduler.PROBE_INTERVAL:
+            elif self.steps_without_probe >= self.cost_probe_interval:
                 expected = K
+                self.cost_probe_interval = min(2 * self.cost_probe_interval, max(base, scheduler.PROBE_INTERVAL_MAX))
             elif self.k_by_cost_choice is None or self.k_by_cost_choice[0] != scheduler.decode_step_index - 1:
                 raise Violation(f"decode step {scheduler.decode_step_index - 1} scheduled without a choice by cost (last {self.k_by_cost_choice})")
             else:
                 expected = self.k_by_cost_choice[1]    # checked against the step times in check_k_by_cost
+                if expected != self.last_cost_choice:
+                    self.cost_probe_interval = base
+                self.last_cost_choice = expected
             if q - 1 != expected:
                 raise Violation(f"decode step with {q - 1} drafts, expected {expected} at acceptance {[round(a, 3) for a in scheduler.acceptance[1:]]}, "
-                                f"step times {scheduler.step_times}, after {self.steps_without_probe} steps without a probe")
+                                f"step times {scheduler.step_times}, after {self.steps_without_probe} steps without a probe (interval {self.cost_probe_interval})")
             self.steps_without_probe = 0 if q - 1 == K else self.steps_without_probe + 1
         elif scheduler.speculative_min_acceptance is not None and scheduler.speculative_disable_by_batch_size is None:
             # Adaptive k alone decides: a step proposes the leading draft positions whose measured
@@ -1064,6 +1075,7 @@ def set_step_costs(engine, rng):
     scheduler.STEP_TIME_WINDOW = rng.randint(1, 6)
     scheduler.MIN_STEP_TIME_SAMPLES = rng.randint(1, scheduler.STEP_TIME_WINDOW)
     scheduler.STEP_TIME_MAX_AGE = rng.randint(2, 40)
+    scheduler.PROBE_INTERVAL_MAX = rng.randint(1, 40)
     engine.model_runner.decode_cost = (rng.randint(0, 200), rng.choice([0, rng.randint(1, 2000)]), rng.randint(1, scheduler.num_speculative_tokens + 1),
                                        rng.choice([0, rng.randint(1, 40)]), rng.choice([0, rng.randint(1, 40)]))
     engine.model_runner.pause = (rng.choice([0, rng.randint(2, 9)]), rng.randint(1, 5000))

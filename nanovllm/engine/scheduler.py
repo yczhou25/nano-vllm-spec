@@ -40,6 +40,12 @@ class Scheduler:
     # proposing K also measure every position's acceptance), so every k is timed and a k timed
     # long ago (another workload) is timed again. The probe steps stay: they measure the positions
     # above the chosen k, and their times, spread over many steps, how the time of K drafts grows.
+    # A probe that leaves the choice as it was doubles the interval to the next one, up to
+    # PROBE_INTERVAL_MAX: a probe costs the time of the drafts above the choice, which mostly fail,
+    # and once the choice has settled most probes change nothing. Any new choice (another bucket,
+    # the contexts grown past a crossing, a probe that moved the rates, the times taken again)
+    # brings the interval back to PROBE_INTERVAL.
+    PROBE_INTERVAL_MAX = 64   # decode steps; with STEP_TIME_MAX_AGE 512, K keeps 8 times in the window
     STEP_TIME_WINDOW = 32
     MIN_STEP_TIME_SAMPLES = 2
     STEP_TIME_MAX_AGE = 512   # decode steps
@@ -63,6 +69,8 @@ class Scheduler:
         self.num_acceptance_samples = [0] * (self.num_speculative_tokens + 1)
         self.num_steps_without_probe = 0    # consecutive decode steps that proposed fewer than K drafts
         self.k_by_cost = bool(config.speculative_k_by_cost) and self.num_speculative_tokens > 0
+        self.num_probe_doublings = 0    # by cost: probes since the choice last changed, each doubling the interval
+        self.last_cost_choice = None
         # A separate draft model runs once per draft, reading its own KV cache each time: the KV cost
         # of a step grows with its drafts. An EAGLE-3 head's cache is one layer, n-gram drafts have none.
         self.kv_slope_by_drafts = self.has_draft_model and not self.has_eagle_head
@@ -132,12 +140,14 @@ class Scheduler:
         if capped:
             k = 0    # a batch this large keeps the GPU busy by itself; the k extra positions would not be free
         per_sequence = k > 0 and self.speculative_per_sequence    # each sequence picks its own number of drafts below
-        probe = self.num_steps_without_probe >= self.PROBE_INTERVAL    # every sequence proposes all K positions, to measure the left-out ones again
+        chosen = False    # k chosen by cost
+        probe = self.num_steps_without_probe >= self.probe_interval()    # every sequence proposes all K positions, to measure the left-out ones again
         if k and self.speculative_min_acceptance is not None and not per_sequence and not probe:
             k = self.num_acceptable_drafts()    # positions rejected too often are left out; the next probe step measures them again
         elif k and self.k_by_cost and not probe and self.running:    # (with async scheduling, a step may find nothing to run while the last one finishes)
             batch_size = min(len(self.running), self.max_num_seqs)
             k = self.num_drafts_by_cost(batch_size, sum(seq.num_cached_tokens for seq in islice(self.running, batch_size)))
+            chosen = True
         kept_seqs = []
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
@@ -171,6 +181,12 @@ class Scheduler:
                 self.num_ragged_steps += len({seq.num_scheduled_tokens for seq in scheduled_seqs}) > 1
                 self.num_steps_without_probe = 0 if all(seq.num_scheduled_tokens == 1 + self.num_speculative_tokens for seq in scheduled_seqs) else self.num_steps_without_probe + 1
             else:
+                if chosen:
+                    if k != self.last_cost_choice:
+                        self.num_probe_doublings = 0    # a new choice: probe at the base interval until it settles
+                    self.last_cost_choice = k
+                elif probe and k and self.k_by_cost and self.probe_interval() < self.PROBE_INTERVAL_MAX:
+                    self.num_probe_doublings += 1    # undone by the next choice if this probe moved it
                 self.num_steps_without_probe = 0 if k == self.num_speculative_tokens else self.num_steps_without_probe + 1
                 self.num_steps_by_k[k] += 1
         return scheduled_seqs, False
@@ -185,6 +201,11 @@ class Scheduler:
         self.num_accepted_by_position = [0] * (k + 1)
         self.num_steps_by_k = [0] * (k + 1)
         self.num_decode_steps = self.num_ragged_steps = self.num_capped_steps = 0    # capped: drafts off by speculative_disable_by_batch_size
+
+    def probe_interval(self) -> int:
+        """Decode steps without a probe after which the next step probes: PROBE_INTERVAL, doubled by
+        cost after each probe that left the choice as it was, up to PROBE_INTERVAL_MAX."""
+        return min(self.PROBE_INTERVAL << self.num_probe_doublings, max(self.PROBE_INTERVAL, self.PROBE_INTERVAL_MAX))
 
     def num_acceptable_drafts(self, seq: Sequence | None = None) -> int:
         """The leading draft positions whose measured acceptance rate reaches the threshold: the
