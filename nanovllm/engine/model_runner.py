@@ -253,8 +253,14 @@ class ModelRunner:
             block_bytes += self.kv_cache_block_bytes(config.draft_hf_config)
             if self.eagle:    # and the hidden cache: the target's fused hidden state of every position (see Eagle3Head)
                 block_bytes += self.block_size * config.draft_hf_config.hidden_size * config.draft_hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0, (f"no room for a KV cache: {total * config.gpu_memory_utilization / 2**30:.1f} GiB budget, "
+        num_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        # Each rank sizes its cache from its own GPU's free memory, but the scheduler hands out block
+        # ids by rank 0's count, to every rank: a rank with less room (another process on its GPU, a
+        # higher peak in its warmup) would write past the end of its cache. All take the smallest,
+        # before any of them checks it, so that they fail together rather than leave the others waiting.
+        config.num_kvcache_blocks = self.min_over_ranks(num_blocks) if self.world_size > 1 else num_blocks
+        assert config.num_kvcache_blocks > 0, (f"no room for a KV cache on {'this' if num_blocks <= 0 else 'another'} rank: on this one "
+                                             f"{total * config.gpu_memory_utilization / 2**30:.1f} GiB budget, "
                                              f"{used / 2**30:.1f} GiB in use on the GPU, {peak / 2**30:.1f} GiB peak allocated by this process")
         self.kv_cache = self.bind_kv_cache(self.model, config.hf_config, config.num_kvcache_blocks)
         if self.draft_model is not None:
@@ -262,6 +268,13 @@ class ModelRunner:
             if self.eagle:
                 self.draft_model.hidden_cache = torch.zeros(config.num_kvcache_blocks * self.block_size + 1, config.draft_hf_config.hidden_size,
                                                             dtype=config.draft_hf_config.dtype, device="cuda")
+
+    def min_over_ranks(self, value: int) -> int:
+        """The smallest of the ranks' values; every rank calls it at the same point."""
+        device = "cuda" if dist.get_backend() == "nccl" else "cpu"    # (the CPU tests run gloo)
+        value = torch.tensor([value], dtype=torch.int64, device=device)
+        dist.all_reduce(value, op=dist.ReduceOp.MIN)
+        return int(value.item())
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)

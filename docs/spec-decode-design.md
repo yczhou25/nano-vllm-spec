@@ -928,6 +928,13 @@ CPU 测试（`tests/test_eagle3_head.py`，现在 14 个）：缩放拷贝（带
 - **估计（没量）**：探测步减到约 1/4，chat batch 32 同步模式下那 0.65% 能省下一半到四分之三。剩下的是探索（每个档里每个 k 先量两遍，约 0.7%），这次没动。`bench_spec.py --probe-interval-max 16` 就是原来的行为，可以在同一个作业里对照。
 - **测试**：单测 `test_probes_back_off_while_the_choice_stays_and_start_over_when_it_moves`：k=2 稳定时，探测落在第 2、7、16、25 步（间隔 2、4、8、8）；接受率变了、改选 k=3 之后，间隔回到 2 再翻倍；阈值模式的间隔不变。原来的探测单测把上限设成和起点一样。模拟器的 7 个按代价模式各自独立复刻这个间隔（每次探测翻倍、有上限、新选择回到起点），`PROBE_INTERVAL_MAX` 在 1–40 里随机，有时比 `PROBE_INTERVAL` 还小；每种 300 个用例全过。100 个种子里翻倍 1371 次、回到起点 1009 次、停在上限 500 步。变异 13 个全部抓到：不退避、上限低于起点时用上限、没有上限、翻倍写成加倍、从不回到起点、每步都回到起点、不记上一个选择、不标记按代价选的步、阈值模式也退避、被 batch 大小规则清零的探测也翻倍、选 k 的步也翻倍、没排上的选择也算（只有模拟器抓到）、回到起点只退一级。
 
+## TP 下各 rank 的 KV 块数要一致（2026-12-09）
+
+上游 issue #312 报的问题，这个仓库也有：`allocate_kv_cache` 用本 rank 这张卡的空闲显存算块数，写进本进程的 `config.num_kvcache_blocks`，而调度器的 `BlockManager` 只看 rank 0 的数，所有 rank 拿到的都是 rank 0 发出的块号。某张卡空闲更少（同卡上有别的进程、warmup 的峰值更高）时，那个 rank 的 cache 比块号短，`store_kvcache` 写出界。草稿模型的 KV cache 和 EAGLE-3 头的 hidden cache 用的是同一个数，一样出界。
+
+- **做法**：`world_size > 1` 时，各 rank 先 `all_reduce(MIN)` 出最小的块数再分配（`ModelRunner.min_over_ranks`，进程组在 init 时已经建好）。检查"放不下 cache"的 assert 放在取最小值之后：只有一个 rank 放不下时，所有 rank 一起报错（报错里说是本 rank 还是别的 rank 没地方），而不是只有它报错、其他 rank 卡在下一次集合通信上。
+- **测试**（`tests/test_tp_kv_blocks.py`）：每个 rank 一个 spawn 出来的进程，用 gloo 进程组，显存数字是编的：3 个 rank 空闲和峰值各不相同时，三个都拿到最小的数，target 和草稿两个 cache 都按它分配；一个 rank 放不下（包括只差不到一个块）时，两个 rank 都报错，60 秒内都返回。变异 8 个全部抓到（不取最小、取最大、求和、先检查再取最小（另一个 rank 挂住）、草稿 cache 或 target cache 用本地数、只在 3 个以上 rank 时取、报错时差一）。GPU 上没有多卡测试，A40 是单卡。
+
 ## 还没做的
 
 - GPU 上 Qwen3-8B 的吞吐对比：已做（见上）。原文：注意力的 `(B, k+1)` 形状、CUDA graph、编译后的拒绝采样器都只能在 GPU 上验证。A40 作业脚本 `cluster/nanovllm-a40.sbatch` 会跑 GPU 测试（贪心结果和 transformers 对比，同步、异步、投机三种模式），以及吞吐对比：随机 prompt（ngram 基本猜不中，看最坏情况）、代码修改任务（让模型给源文件加 docstring 后原样输出）和开放问答，batch 1/8/32，k=0/2/4。草稿模型的 GPU 测试（0.6B 给自己打草稿，接受率应接近 1）在 `tests/test_model_gpu.py` 的 `draft` 模式里。
