@@ -145,11 +145,86 @@ def test_batch_sizes_share_a_bucket_by_cuda_graph():
     fill(scheduler, 3, HEAD_STEP_MS)
     assert list(scheduler.step_times) == [8]
     assert scheduler.num_drafts_by_cost(8, 0) == 3    # the same bucket
-    assert scheduler.num_drafts_by_cost(9, 0) == 4    # another bucket: nothing timed yet, K first
+    assert scheduler.num_drafts_by_cost(9, 0) == 3    # another bucket: nothing timed there yet, bucket 8's lines borrowed (see below)
     assert list(scheduler.step_times) == [8, 16]
     # max_num_seqs not a multiple of 16: batches 17-20 run the graph of 20; below 8, one bucket.
     assert [make_scheduler(1, max_num_seqs=20).step_time_bucket(b) for b in (1, 8, 9, 16, 17, 20)] == [8, 8, 16, 16, 20, 20]
     assert [make_scheduler(1, max_num_seqs=5).step_time_bucket(b) for b in (1, 4, 5)] == [5, 5, 5]
+
+
+def test_a_new_bucket_borrows_the_lines_of_a_bucket_that_timed_every_k():
+    # A batch of 32 shrinking to 16 at its tail: bucket 16 proposes what bucket 32's lines choose,
+    # rather than timing every k from K down, and times only the k it proposes.
+    scheduler = make_scheduler(1, max_num_seqs=32)
+    scheduler.acceptance[1:] = HEAD_ACCEPTANCE
+    fill(scheduler, 32, HEAD_STEP_MS)
+    assert scheduler.num_drafts_by_cost(16, 0) == 3
+    for _ in range(2):
+        scheduler.record_step_time(16, 3, 0, 0.8 * HEAD_STEP_MS[3] / 1000)    # 20% faster than in bucket 32
+    assert scheduler.num_drafts_by_cost(16, 0) == 3
+    assert [len(samples) for samples in scheduler.step_times[16]] == [0, 0, 0, 2, 0]
+    scheduler.BORROW_STEP_TIMES = False
+    assert scheduler.num_drafts_by_cost(16, 0) == 4    # every k timed in the bucket itself, K first
+
+
+def test_borrowed_lines_are_scaled_by_the_bucket_s_own_times():
+    scheduler = make_scheduler(1, max_num_seqs=32)
+    scheduler.acceptance[1:] = [0.6, 0.0, 0.0, 0.0]
+    fill(scheduler, 32, [10, 20, 30, 40, 50])    # 1/10 beats 1.6/20
+    assert scheduler.num_drafts_by_cost(32, 0) == 0
+    # Bucket 16 timed k = 1 at half bucket 32's time: its borrowed k = 0 takes 5 ms, and 1/5 still
+    # beats 1.6/10 (unscaled, 1/10 would lose to it). Measured at these KV tokens, the scale holds
+    # at others.
+    for _ in range(2):
+        scheduler.record_step_time(16, 1, 4000, 0.010)
+    assert scheduler.num_drafts_by_cost(16, 4000) == 0
+    # The lender's times grow with the KV tokens (it measured k = 4 at two context lengths): the
+    # scale is taken at the step's KV tokens. At 4000, k = 1 takes 20 + 4 = 24 ms there against 10
+    # here (scale 10/24): k = 0 borrows (10 + 4) * 10/24 = 5.8 ms, 1/5.8 against 1.6/10, still k = 0.
+    scheduler.record_step_time(32, 4, 4000, 0.054)
+    scheduler.record_step_time(32, 4, 4000, 0.054)
+    assert scheduler.step_time_lines(scheduler.step_times[32])[0][1] == pytest.approx(1e-6)
+    assert scheduler.num_drafts_by_cost(16, 4000) == 0
+
+
+def test_the_scale_comes_from_the_most_timed_k_the_larger_of_two():
+    scheduler = make_scheduler(1, max_num_seqs=32)
+    scheduler.acceptance[1:] = [1.0] * K
+    fill(scheduler, 32, [10, 60, 60, 60, 60])    # of the k bucket 16 borrows, k = 0 is the best
+    for _ in range(2):    # k = 1 at 0.2 times the lender's time, k = 3 at 0.8 times
+        scheduler.record_step_time(16, 1, 0, 0.012)
+        scheduler.record_step_time(16, 3, 0, 0.048)
+    # Scaled by k = 3 (as timed as k = 1, and larger): k = 0 borrows 8 ms, 1/8 loses to 2/12.
+    assert scheduler.num_drafts_by_cost(16, 0) == 1
+    scheduler.record_step_time(16, 1, 0, 0.012)
+    # Now k = 1 is the most timed: scale 0.2, k = 0 borrows 2 ms, and 1/2 wins.
+    assert scheduler.num_drafts_by_cost(16, 0) == 0
+
+
+def test_a_bucket_s_own_times_win_over_borrowed_ones():
+    scheduler = make_scheduler(1, max_num_seqs=32)
+    scheduler.acceptance[1:] = HEAD_ACCEPTANCE
+    fill(scheduler, 32, HEAD_STEP_MS)    # k = 3 there
+    fill(scheduler, 16, [10, 30, 30, 30, 30], samples=1)
+    assert scheduler.num_drafts_by_cost(16, 0) == 3    # one time each: k = 0 is still borrowed
+    fill(scheduler, 16, [10, 30, 30, 30, 30], samples=1)
+    assert scheduler.num_drafts_by_cost(16, 0) == 0    # timed twice: its own lines, 1/10 against 2.19/30
+
+
+def test_the_lender_is_the_nearest_bucket_with_every_k_timed_and_recent_times():
+    scheduler = make_scheduler(1, max_num_seqs=64, max_age=6)
+    scheduler.acceptance[1:] = [1.0, 1.0, 1.0, 1.0]
+    fill(scheduler, 8, [10, 60, 60, 60, 60])      # k = 0 by bucket 8's times
+    fill(scheduler, 32, [10, 12, 40, 40, 40])     # k = 1 by bucket 32's
+    fill(scheduler, 64, [10, 60, 60, 15, 60])     # k = 3 by bucket 64's
+    fill(scheduler, 16, [10, 10, 10, 10, 10], samples=1)    # bucket 16's own: one time each, not enough
+    assert scheduler.num_drafts_by_cost(16, 0) == 0     # bucket 8 is nearer than 32
+    assert scheduler.num_drafts_by_cost(48, 0) == 3     # 32 and 64 as near: the larger
+    scheduler.step_times[8][2].clear()                  # bucket 8 no longer has every k timed
+    assert scheduler.num_drafts_by_cost(16, 0) == 1     # 32 lends
+    scheduler.decode_step_index += 7                     # every time older than STEP_TIME_MAX_AGE
+    assert scheduler.num_drafts_by_cost(40, 0) == 4     # no lender left: K first
+    assert all(not samples for table in scheduler.step_times.values() for samples in table)
 
 
 def test_probes_still_measure_the_positions_above_the_choice():

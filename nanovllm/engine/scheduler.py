@@ -38,7 +38,11 @@ class Scheduler:
     # MIN_STEP_TIME_SAMPLES times in its bucket, counting only those of the last STEP_TIME_MAX_AGE
     # decode steps, is proposed before any choice is made, the largest first (the first steps
     # proposing K also measure every position's acceptance), so every k is timed and a k timed
-    # long ago (another workload) is timed again. The probe steps stay: they measure the positions
+    # long ago (another workload) is timed again. A bucket entered while another bucket has every k
+    # timed (a batch shrinking at its tail, or growing) borrows that bucket's lines instead, for the
+    # k it has not timed itself, scaled by how its own most-timed k compares with the lender's: the
+    # first step proposes what the lender's lines choose, and the bucket times only what it chooses
+    # (BORROW_STEP_TIMES). The probe steps stay: they measure the positions
     # above the chosen k, and their times, spread over many steps, how the time of K drafts grows.
     # A probe that leaves the choice as it was doubles the interval to the next one, up to
     # PROBE_INTERVAL_MAX: a probe costs the time of the drafts above the choice, which mostly fail,
@@ -49,6 +53,7 @@ class Scheduler:
     STEP_TIME_WINDOW = 32
     MIN_STEP_TIME_SAMPLES = 2
     STEP_TIME_MAX_AGE = 512   # decode steps
+    BORROW_STEP_TIMES = True
     STEP_TIME_SMALL_BATCH = 8  # batches up to this size share a bucket: a step reads the weights once, whatever the batch (A40, 8B: 25.6 ms at batch 1, about 27 at batch 8)
 
     def __init__(self, config: Config):
@@ -264,20 +269,46 @@ class Scheduler:
             lines.append((median_low([t - slope * x for _, x, t in samples]) if samples else 0.0, slope))
         return lines
 
-    def num_drafts_by_cost(self, batch_size: int, kv_tokens: int) -> int:
-        """The number of drafts with the most expected tokens per second at this batch size and
-        this many KV tokens, or the largest one still to be timed (see STEP_TIME_WINDOW). Ties go
-        to fewer drafts."""
-        times = self.step_time_table(batch_size)
+    def drop_old_step_times(self, times: list[deque[tuple[int, int, float]]]):
         oldest = self.decode_step_index - self.STEP_TIME_MAX_AGE
         for samples in times:
             while samples and samples[0][0] < oldest:
                 samples.popleft()
-        for k in range(self.num_speculative_tokens, -1, -1):
-            if len(times[k]) < self.MIN_STEP_TIME_SAMPLES:
-                return k
+
+    def step_time_lender(self, bucket: int) -> list[deque[tuple[int, int, float]]] | None:
+        """The step times of the nearest bucket with every k timed, if any (the larger of two as
+        near; asked for a bucket that has not timed every k itself)."""
+        for other in sorted(self.step_times, key=lambda size: (abs(size - bucket), -size)):
+            times = self.step_times[other]
+            self.drop_old_step_times(times)
+            if all(len(samples) >= self.MIN_STEP_TIME_SAMPLES for samples in times):
+                return times
+        return None
+
+    def num_drafts_by_cost(self, batch_size: int, kv_tokens: int) -> int:
+        """The number of drafts with the most expected tokens per second at this batch size and
+        this many KV tokens, by the bucket's lines, borrowed for the k it has not timed yet (see
+        BORROW_STEP_TIMES), or without a lender the largest k still to be timed (see
+        STEP_TIME_WINDOW). Ties go to fewer drafts."""
+        times = self.step_time_table(batch_size)
+        self.drop_old_step_times(times)
+        untimed = [k for k, samples in enumerate(times) if len(samples) < self.MIN_STEP_TIME_SAMPLES]
+        lender = self.step_time_lender(self.step_time_bucket(batch_size)) if untimed and self.BORROW_STEP_TIMES else None
+        if untimed and lender is None:
+            return max(untimed)
+        lines = self.step_time_lines(times)
+        if untimed:
+            borrowed = self.step_time_lines(lender)
+            anchor = max(range(len(times)), key=lambda k: (len(times[k]), k))    # this bucket's most-timed k
+            scale = 1.0
+            if times[anchor]:
+                own, theirs = (base + slope * kv_tokens for base, slope in (lines[anchor], borrowed[anchor]))
+                if theirs > 0:    # (a line is never below 0: see step_time_lines)
+                    scale = own / theirs
+            for k in untimed:
+                lines[k] = (borrowed[k][0] * scale, borrowed[k][1] * scale)
         best_k, best_rate, expected = 0, 0.0, 1.0
-        for k, (base, slope) in enumerate(self.step_time_lines(times)):
+        for k, (base, slope) in enumerate(lines):
             if k:
                 expected += self.acceptance[k]    # position k is accepted only with the k - 1 before it: the rates add up to the expected accepted drafts
             seconds = base + slope * kv_tokens
