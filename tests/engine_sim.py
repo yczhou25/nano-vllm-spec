@@ -153,7 +153,7 @@ def make_engine(num_blocks, block_size, max_num_seqs, max_num_batched_tokens, as
             if batch_size != min(len(engine.scheduler.running), engine.scheduler.max_num_seqs) or kv_tokens != sum(seq.num_cached_tokens for seq in running):
                 raise Violation(f"k chosen for {batch_size} sequences and {kv_tokens} KV tokens, running {[(seq.seq_id, seq.num_cached_tokens) for seq in engine.scheduler.running]}")
             k = choose(batch_size, kv_tokens)
-            model.check_k_by_cost(engine.scheduler, kv_tokens, k)
+            model.check_k_by_cost(engine.scheduler, batch_size, kv_tokens, k)
             model.k_by_cost_choice = (engine.scheduler.decode_step_index, k)
             return k
 
@@ -635,11 +635,12 @@ class FakeModel:
                 raise Violation(f"seq {seq.seq_id}: draft inputs {ids[starts[i] + 1:starts[i] + 1 + num_drafts[i]]} != proposed {draft_model.drafts[i]}")
         return ids, draft_model.drafts
 
-    def check_k_by_cost(self, scheduler, kv_tokens, k):
+    def check_k_by_cost(self, scheduler, batch_size, kv_tokens, k):
         """The scheduler's choice by cost, against its step times recomputed here in exact
-        arithmetic: the largest k with too few times, or else a k whose expected tokens per time
-        unit at kv_tokens, by the lines through the times (Scheduler.step_time_lines, fitted here as
-        a least-squares problem of its own), are the best's to rounding."""
+        arithmetic: the largest k with too few times, or else the largest k whose expected tokens
+        per time unit at kv_tokens, by the lines through the times (Scheduler.step_time_lines,
+        fitted here as a least-squares problem of its own), are within MORE_DRAFTS_MARGIN /
+        batch_size of the best's, to rounding."""
         K = self.num_speculative_tokens
         # The simulated batches never exceed 8 sequences: one bucket, the largest CUDA graph up to 8.
         if scheduler.max_num_seqs > 8 or list(scheduler.step_times) != [scheduler.max_num_seqs]:
@@ -662,9 +663,11 @@ class FakeModel:
             if seconds <= 0:    # a decode step attends to every prompt: the line is above 0 there
                 raise Violation(f"{j} drafts take {seconds} at {kv_tokens} KV tokens by the step times {table}")
             rates.append(Fraction(expected) / seconds)
-        if rates[k] < max(rates) * (1 - Fraction(1, 10 ** 9)):
-            raise Violation(f"{k} drafts chosen at {kv_tokens} KV tokens, rates {[float(r) for r in rates]}, "
-                            f"acceptance {scheduler.acceptance[1:]}, step times {table}")
+        least = max(rates) * (1 - Fraction(scheduler.MORE_DRAFTS_MARGIN) / batch_size)
+        rounding = Fraction(1, 10 ** 9)
+        if rates[k] < least * (1 - rounding) or any(rate > least * (1 + rounding) for rate in rates[k + 1:]):
+            raise Violation(f"{k} drafts chosen at batch {batch_size} and {kv_tokens} KV tokens, rates {[float(r) for r in rates]}, "
+                            f"margin {scheduler.MORE_DRAFTS_MARGIN}, acceptance {scheduler.acceptance[1:]}, step times {table}")
 
     def _decode(self, seqs, meta):
         bs = self.block_size
@@ -1076,6 +1079,7 @@ def set_step_costs(engine, rng):
     scheduler.MIN_STEP_TIME_SAMPLES = rng.randint(1, scheduler.STEP_TIME_WINDOW)
     scheduler.STEP_TIME_MAX_AGE = rng.randint(2, 40)
     scheduler.PROBE_INTERVAL_MAX = rng.randint(1, 40)
+    scheduler.MORE_DRAFTS_MARGIN = rng.choice([0.0, Scheduler.MORE_DRAFTS_MARGIN, rng.uniform(0, 0.5)])
     engine.model_runner.decode_cost = (rng.randint(0, 200), rng.choice([0, rng.randint(1, 2000)]), rng.randint(1, scheduler.num_speculative_tokens + 1),
                                        rng.choice([0, rng.randint(1, 40)]), rng.choice([0, rng.randint(1, 40)]))
     engine.model_runner.pause = (rng.choice([0, rng.randint(2, 9)]), rng.randint(1, 5000))

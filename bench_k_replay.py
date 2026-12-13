@@ -8,10 +8,12 @@ there is drawn once, so two runs differ only by the numbers of drafts they chose
 --batch-size at a time, each prompt --prompt-tokens long and generating up to --max-tokens.
 
 It runs fixed k = 0..K; k by cost as in A40 job 1770341 (a probe every 16 steps, every bucket timing
-every k itself), with the probe backoff, and with the backoff and the lines borrowed between buckets
-(the default); and an oracle that knows the step times and rates (no timing steps, no probes). So the
-cost of the timing and probe steps can be read off, and changes to them tried, without a GPU. The time model only holds near the context
-lengths the row measured, and the acceptance is the batch's average, the same for every sequence.
+every k itself), with the probe backoff, with the backoff and the lines borrowed between buckets, and
+with near ties going to more drafts as well (the default); and an oracle that knows the step times and
+rates (no timing steps, no probes). So the cost of the timing and probe steps can be read off, and
+changes to them tried, without a GPU. --decompose adds the default with the true acceptance rates in
+place of the measured ones, and with step times that never age. The time model only holds near the
+context lengths the row measured, and the acceptance is the batch's average, the same for every sequence.
 
     python bench_k_replay.py docs/benchmarks/qwen3-8b-a40-kcost2.txt chat32_eagle_cost
 """
@@ -50,6 +52,16 @@ def read_row(path: str, name: str):
     return acceptance, lines
 
 
+class TrueAcceptance(Scheduler):
+    """Chooses k by its measured step times, but with the true acceptance rates."""
+    def num_drafts_by_cost(self, batch_size, kv_tokens):
+        measured, self.acceptance = self.acceptance, [1.0] + list(self.true_acceptance)
+        try:
+            return super().num_drafts_by_cost(batch_size, kv_tokens)
+        finally:
+            self.acceptance = measured
+
+
 class Oracle(Scheduler):
     """Knows the true step times and rates: no timing steps, no probes."""
     def num_drafts_by_cost(self, batch_size, kv_tokens):
@@ -61,17 +73,22 @@ class Oracle(Scheduler):
         return max(range(len(rates)), key=lambda k: (rates[k], -k))
 
 
-def replay(acceptance, lines, k, by_cost, args, probe_interval_max=None, borrow=True, oracle=False):
+def replay(acceptance, lines, k, by_cost, args, probe_interval_max=None, borrow=True, margin=None, oracle=False, true_acceptance=False, max_age=None):
     """Simulated seconds and tokens of the whole run, and decode steps by k."""
     rng = random.Random(args.seed)
     Sequence.block_size = 256
     config = types.SimpleNamespace(max_num_seqs=512, max_num_batched_tokens=16384, eos=-1, kvcache_block_size=256, num_kvcache_blocks=4096,
                                    num_speculative_tokens=k, speculative_model=None, speculative_disable_by_batch_size=None,
                                    speculative_min_acceptance=None, speculative_per_sequence=False, speculative_k_by_cost=by_cost, async_scheduling=False)
-    scheduler = (Oracle if oracle else Scheduler)(config)
+    scheduler = (Oracle if oracle else TrueAcceptance if true_acceptance else Scheduler)(config)
     if probe_interval_max is not None:
         scheduler.PROBE_INTERVAL_MAX = probe_interval_max
+    if margin is not None:
+        scheduler.MORE_DRAFTS_MARGIN = margin
+    if max_age is not None:
+        scheduler.STEP_TIME_MAX_AGE = max_age
     scheduler.BORROW_STEP_TIMES = borrow
+    scheduler.true_acceptance = acceptance
     if oracle:
         scheduler.true_lines, scheduler.true_acceptance = lines, acceptance
         scheduler.PROBE_INTERVAL = 10 ** 9
@@ -123,15 +140,20 @@ def main():
     parser.add_argument("--early-stop", type=float, default=0.12, help="share of requests that stop early, at a uniform length between max_tokens / 5 and max_tokens")
     parser.add_argument("--noise", type=float, default=0.01, help="relative standard deviation of a step's time")
     parser.add_argument("--seeds", type=int, default=5)
+    parser.add_argument("--decompose", action="store_true", help="also run the default with the true acceptance rates, and with step times that never age")
     args = parser.parse_args()
 
     acceptance, lines = read_row(args.file, args.row)
     K = len(acceptance)
     runs = [(f"fixed k={k}", {"k": k, "by_cost": False}) for k in range(K + 1)]
-    runs += [("cost, probe every 16", {"k": K, "by_cost": True, "probe_interval_max": 16, "borrow": False}),
-             (f"cost, probe backoff to {Scheduler.PROBE_INTERVAL_MAX}", {"k": K, "by_cost": True, "borrow": False}),
-             ("cost, backoff, borrowed lines", {"k": K, "by_cost": True}),
+    runs += [("cost, probe every 16", {"k": K, "by_cost": True, "probe_interval_max": 16, "borrow": False, "margin": 0.0}),
+             (f"cost, probe backoff to {Scheduler.PROBE_INTERVAL_MAX}", {"k": K, "by_cost": True, "borrow": False, "margin": 0.0}),
+             ("cost, backoff, borrowed lines", {"k": K, "by_cost": True, "margin": 0.0}),
+             ("cost, + near ties to more drafts", {"k": K, "by_cost": True}),
              ("oracle (no timing, no probes)", {"k": K, "by_cost": True, "oracle": True})]
+    if args.decompose:
+        runs += [("default, true acceptance", {"k": K, "by_cost": True, "true_acceptance": True}),
+                 ("default, times never age", {"k": K, "by_cost": True, "max_age": 10 ** 9})]
     print(f"{args.row}: acceptance {acceptance}, buckets {sorted(lines)}, {args.num_prompts} prompts at batch {args.batch_size}, {args.seeds} seeds")
     results = {}
     for name, kwargs in runs:

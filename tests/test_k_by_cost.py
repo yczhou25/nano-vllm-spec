@@ -98,12 +98,18 @@ def test_a_draft_pays_when_it_is_accepted_more_often_than_it_slows_the_step():
     assert scheduler.num_drafts_by_cost(4, 0) == 1
 
 
-def test_ties_go_to_fewer_drafts():
+def test_near_ties_go_to_more_drafts_by_a_margin_that_shrinks_with_the_batch():
+    # Tokens per ms: 1/10 (best), 1.5/15.1 (0.66% less), 1.5/15.2 (1.32% less), 1.5/16 (6.25% less).
+    # Batches up to 8 share a bucket: the same lines, a margin of 2% / batch size.
     scheduler = make_scheduler(1)
     scheduler.acceptance[1:] = [0.5, 0.0, 0.0, 0.0]
-    fill(scheduler, 1, [10.0, 15.0, 15.0, 15.0, 15.0])    # 1/10 = 1.5/15
+    fill(scheduler, 1, [10.0, 15.1, 15.2, 16.0, 16.0])
+    assert [scheduler.num_drafts_by_cost(b, 0) for b in (1, 2, 4, 8)] == [2, 1, 0, 0]    # the most drafts within 2%, 1%, 0.5%, 0.25%
+    assert decode(scheduler, 1) == 2
+    scheduler.acceptance[1:] = [0.5, 0.0, 0.0, 0.0]    # (the step measured positions 1 and 2)
+    scheduler.MORE_DRAFTS_MARGIN = 0.0
     assert scheduler.num_drafts_by_cost(1, 0) == 0
-    fill(scheduler, 1, [10.0, 14.0, 14.0, 14.0, 14.0], samples=8)    # k = 1 now wins; positions 2-4 add nothing
+    fill(scheduler, 1, [10.0, 15.0, 16.0, 16.0, 16.0], samples=8)    # 1/10 = 1.5/15: a tie goes to more drafts
     assert scheduler.num_drafts_by_cost(1, 0) == 1
 
 

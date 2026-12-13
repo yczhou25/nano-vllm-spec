@@ -49,11 +49,20 @@ class Scheduler:
     # and once the choice has settled most probes change nothing. Any new choice (another bucket,
     # the contexts grown past a crossing, a probe that moved the rates, the times taken again)
     # brings the interval back to PROBE_INTERVAL.
+    # The positions above the choice are measured by the probes only, one sample per sequence per
+    # probe, while the chosen ones get one every step. At batch 1 a position whose rate dipped just
+    # below where it pays (a run of rejections) is dropped and then waits for an accepted probe draft
+    # to lift it back, several probes, hundreds of steps; meanwhile the steps run without a draft
+    # that pays. So among the k whose rates are within MORE_DRAFTS_MARGIN / batch size of the best,
+    # the step proposes the most drafts: a position that pays about as much as it costs stays
+    # proposed and measured, at a cost of at most that share of the rate. A batch of b sequences
+    # brings b samples per probe, and the margin shrinks with it.
     PROBE_INTERVAL_MAX = 64   # decode steps; with STEP_TIME_MAX_AGE 512, K keeps 8 times in the window
     STEP_TIME_WINDOW = 32
     MIN_STEP_TIME_SAMPLES = 2
     STEP_TIME_MAX_AGE = 512   # decode steps
     BORROW_STEP_TIMES = True
+    MORE_DRAFTS_MARGIN = 0.02  # of the best rate, divided by the batch size
     STEP_TIME_SMALL_BATCH = 8  # batches up to this size share a bucket: a step reads the weights once, whatever the batch (A40, 8B: 25.6 ms at batch 1, about 27 at batch 8)
 
     def __init__(self, config: Config):
@@ -289,7 +298,8 @@ class Scheduler:
         """The number of drafts with the most expected tokens per second at this batch size and
         this many KV tokens, by the bucket's lines, borrowed for the k it has not timed yet (see
         BORROW_STEP_TIMES), or without a lender the largest k still to be timed (see
-        STEP_TIME_WINDOW). Ties go to fewer drafts."""
+        STEP_TIME_WINDOW). Of the k within MORE_DRAFTS_MARGIN / batch_size of the best, the most
+        drafts."""
         times = self.step_time_table(batch_size)
         self.drop_old_step_times(times)
         untimed = [k for k, samples in enumerate(times) if len(samples) < self.MIN_STEP_TIME_SAMPLES]
@@ -307,15 +317,14 @@ class Scheduler:
                     scale = own / theirs
             for k in untimed:
                 lines[k] = (borrowed[k][0] * scale, borrowed[k][1] * scale)
-        best_k, best_rate, expected = 0, 0.0, 1.0
+        rates, expected = [], 1.0
         for k, (base, slope) in enumerate(lines):
             if k:
                 expected += self.acceptance[k]    # position k is accepted only with the k - 1 before it: the rates add up to the expected accepted drafts
             seconds = base + slope * kv_tokens
-            rate = expected / seconds if seconds > 0 else math.inf
-            if rate > best_rate:
-                best_k, best_rate = k, rate
-        return best_k
+            rates.append(expected / seconds if seconds > 0 else math.inf)
+        least = max(rates) * (1 - self.MORE_DRAFTS_MARGIN / batch_size)
+        return max(k for k, rate in enumerate(rates) if rate >= least)
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
