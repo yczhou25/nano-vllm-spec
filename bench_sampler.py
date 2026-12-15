@@ -1,6 +1,7 @@
 """Time the samplers' kernels on their own: DraftSampler, Sampler and RejectionSampler (one-hot
-drafts and sampled drafts) on random logits of the model's vocabulary, per batch size, with the
-eager argmax and logsumexp of the same rows for comparison. Prints microseconds per call (CUDA
+drafts and sampled drafts; on the GPU its Triton kernels, and its compiled torch path for
+comparison) on random logits of the model's vocabulary, per batch size, with the eager argmax and
+logsumexp of the same rows for comparison. Prints microseconds per call (CUDA
 events, after a warmup that also compiles). Runs with the repository's sampler.py, so the same
 script before and after a change to it measures that change.
 
@@ -68,6 +69,8 @@ def time_rows(rows: int, vocab: int, k: int, temperature: float, dtype: torch.dt
         "DraftSampler": lambda: draft_sampler(logits, temperatures),
         "RejectionSampler, one-hot drafts": lambda: rejection_sampler(step_logits, temperatures, drafts),
         "RejectionSampler, sampled drafts": lambda: rejection_sampler(step_logits, temperatures, drafts, draft_logits=draft_logits, draft_log_norms=draft_log_norms),
+        "RejectionSampler torch path, one-hot": lambda: rejection_sampler.torch_forward(step_logits, temperatures, drafts),
+        "RejectionSampler torch path, sampled": lambda: rejection_sampler.torch_forward(step_logits, temperatures, drafts, draft_logits=draft_logits, draft_log_norms=draft_log_norms),
     }
     for name, fn in ops.items():
         print(f"{rows:>4} {name:<40} {microseconds(fn):>8.1f}", flush=True)
@@ -103,6 +106,16 @@ def check_precision(vocab: int, dtype: torch.dtype):
         if temperature == 0.0:
             greedy = logits.argmax(dim=-1)
             print(f"  T=0 greedy tokens == torch.argmax: fused_sample {torch.equal(tokens, greedy)}, torch_forward {torch.equal(torch_tokens, greedy)}")
+    # RejectionSampler at T=0: the kernels and the torch path keep the same drafts and pick the same tokens.
+    k, seqs = 4, rows // 5
+    step_logits = logits[:seqs * (k + 1)]
+    argmax = step_logits.argmax(dim=-1).view(seqs, k + 1)
+    drafts = argmax[:, :k].clone()
+    drafts[::3, 1] = (drafts[::3, 1] + 1) % vocab    # every third sequence rejected at its second draft
+    zeros = torch.zeros(seqs, device="cuda")
+    rejection_sampler = RejectionSampler()
+    same = torch.equal(rejection_sampler(step_logits, zeros, drafts), rejection_sampler.torch_forward(step_logits, zeros, drafts))
+    print(f"  T=0 RejectionSampler kernels == torch path: {same}")
 
 
 def main():

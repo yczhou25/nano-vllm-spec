@@ -121,9 +121,142 @@ if triton is not None:
         tl.store(log_norms_ptr + row, log_norm)
 
 
+    @triton.jit(do_not_specialize=["seed"])
+    def _reject_tiles_kernel(logits_ptr, temperatures_ptr, draft_ids_ptr, token_index_ptr, num_drafts_ptr, greedy_max_ptr,
+                             greedy_index_ptr, scaled_max_ptr, scaled_sum_ptr, gumbel_max_ptr, gumbel_index_ptr, vocab_size, k,
+                             tiles, seed, RAGGED: tl.constexpr, ONE_HOT: tl.constexpr, BLOCK: tl.constexpr):
+        """Stage 1 of fused_reject: _sample_tiles_kernel for row i * (k + 1) + j, position j of sequence
+        i (the logits row token_index[i, j] in a ragged batch; the positions after its num_drafts
+        read nothing and write neutral partials). With one-hot drafts the Gumbel max leaves out draft j: if draft j is rejected, the
+        token after it is drawn from p without it, and this is that draw."""
+        row = tl.program_id(0)
+        tile = tl.program_id(1)
+        seq = row // (k + 1)
+        position = row % (k + 1)
+        if RAGGED:
+            num_drafts = tl.load(num_drafts_ptr + seq).to(tl.int32)
+            source = tl.load(token_index_ptr + row).to(tl.int64)
+        else:
+            num_drafts = k
+            source = row.to(tl.int64)
+        offsets = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < tl.where(position <= num_drafts, vocab_size, 0)    # a ragged sequence's positions after its drafts: no read, neutral partials
+        logits = tl.load(logits_ptr + source * vocab_size + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+        greedy_max, greedy_index = tl.max(logits, axis=0, return_indices=True)
+        scaled = logits / tl.maximum(tl.load(temperatures_ptr + row), 1e-10)
+        scaled_max = tl.max(scaled, axis=0)
+        scaled_sum = tl.sum(tl.exp(scaled - tl.where(scaled_max == float("-inf"), 0.0, scaled_max)), axis=0)
+        u0, u1, u2, u3 = tl.rand4x(seed, row * vocab_size + tile * BLOCK + tl.arange(0, BLOCK // 4))
+        uniform = tl.reshape(tl.join(tl.join(u0, u1), tl.join(u2, u3)), [BLOCK])
+        gumbel = -tl.log(-tl.log(tl.maximum(uniform, 1e-20)))
+        if ONE_HOT:
+            mask = mask & (offsets != tl.load(draft_ids_ptr + seq * k + position, mask=position < num_drafts, other=-1))
+        gumbel_max, gumbel_index = tl.max(tl.where(mask, scaled + gumbel, float("-inf")), axis=0, return_indices=True)
+        partial = row * tiles + tile
+        tl.store(greedy_max_ptr + partial, greedy_max)
+        tl.store(greedy_index_ptr + partial, greedy_index + tile * BLOCK)
+        tl.store(scaled_max_ptr + partial, scaled_max)
+        tl.store(scaled_sum_ptr + partial, scaled_sum)
+        tl.store(gumbel_max_ptr + partial, gumbel_max)
+        tl.store(gumbel_index_ptr + partial, gumbel_index + tile * BLOCK)
+
+    @triton.jit(do_not_specialize=["seed"])
+    def _reject_accept_kernel(logits_ptr, temperatures_ptr, draft_ids_ptr, token_index_ptr, num_drafts_ptr, draft_logits_ptr,
+                              draft_log_norms_ptr, tokens_ptr, log_norms_ptr, out_ptr, residual_ptr, vocab_size, k, seed,
+                              RAGGED: tl.constexpr, ONE_HOT: tl.constexpr, KP: tl.constexpr):
+        """Stage 3 of fused_reject, one program per sequence: which drafts are accepted, and the
+        sequence's output row. Draft j is accepted with probability p_j(d_j), or min(1, p_j(d_j) /
+        q_j(d_j)) with the draft model's logits; on a greedy row if it is the argmax. The token after
+        the accepted drafts is stage 2's at that position: the sample there (from p without the
+        rejected draft, or from p after the last draft), or the argmax. With q, a rejected draft's
+        residual is drawn by stages 4 and 5: the position goes to residual_ptr (-1: none)."""
+        seq = tl.program_id(0)
+        if RAGGED:
+            num_drafts = tl.load(num_drafts_ptr + seq).to(tl.int32)
+        else:
+            num_drafts = k
+        temperature = tl.load(temperatures_ptr + seq)
+        t = tl.maximum(temperature, 1e-10)
+        j = tl.arange(0, KP)
+        is_draft = j < num_drafts
+        rows = seq * (k + 1) + j
+        drafts = tl.load(draft_ids_ptr + seq * k + j, mask=is_draft, other=0)
+        if RAGGED:
+            sources = tl.load(token_index_ptr + rows, mask=is_draft, other=0).to(tl.int64)
+        else:
+            sources = rows.to(tl.int64)
+        target = tl.load(logits_ptr + sources * vocab_size + drafts, mask=is_draft, other=float("-inf")).to(tl.float32)
+        log_ratio = target / t - tl.load(log_norms_ptr + rows, mask=is_draft, other=0.0)    # log p_j(d_j)
+        if not ONE_HOT:
+            draft = tl.load(draft_logits_ptr + (seq * k + j).to(tl.int64) * vocab_size + drafts, mask=is_draft, other=0.0).to(tl.float32)
+            log_ratio = log_ratio - (draft / t - tl.load(draft_log_norms_ptr + seq * k + j, mask=is_draft, other=0.0))    # - log q_j(d_j)
+        uniform = tl.rand(seed, seq * KP + j)
+        greedy_hit = tl.load(tokens_ptr + rows, mask=is_draft, other=-1) == drafts
+        accepted = tl.where(temperature == 0.0, greedy_hit, uniform < tl.exp(log_ratio)) & is_draft
+        num_accepted = tl.min(tl.where(accepted, KP, j), axis=0)    # the first position not accepted
+        token = tl.load(tokens_ptr + seq * (k + 1) + num_accepted)
+        row = tl.where(j < num_accepted, drafts, tl.where(j == num_accepted, token, -1))
+        tl.store(out_ptr + seq * (k + 1) + j, row.to(tl.int64), mask=j <= k)
+        if not ONE_HOT:
+            rejected = (num_accepted < num_drafts) & (temperature != 0.0)
+            tl.store(residual_ptr + seq, tl.where(rejected, num_accepted, -1))
+
+    @triton.jit(do_not_specialize=["seed"])
+    def _residual_tiles_kernel(logits_ptr, temperatures_ptr, token_index_ptr, draft_logits_ptr, draft_log_norms_ptr, log_norms_ptr,
+                               residual_ptr, norm_ptr, gumbel_max_ptr, gumbel_index_ptr, vocab_size, k, tiles, seed,
+                               RAGGED: tl.constexpr, BLOCK: tl.constexpr):
+        """Stage 4 of fused_reject (drafts sampled from q), one program per (sequence with a rejected
+        draft, tile): the residual max(0, p - q_j) at the rejected position j, its sum, and the
+        Gumbel max of its log, which draws from norm(max(0, p - q_j)). The noise is stage 1's for
+        that row, whose own sample (from p) is used only if the residual is 0 everywhere."""
+        seq = tl.program_id(0)
+        tile = tl.program_id(1)
+        position = tl.load(residual_ptr + seq)
+        if position >= 0:
+            row = seq * (k + 1) + position
+            if RAGGED:
+                source = tl.load(token_index_ptr + row).to(tl.int64)
+            else:
+                source = row.to(tl.int64)
+            t = tl.maximum(tl.load(temperatures_ptr + seq), 1e-10)
+            offsets = tile * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < vocab_size
+            target = tl.load(logits_ptr + source * vocab_size + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+            draft = tl.load(draft_logits_ptr + (seq * k + position).to(tl.int64) * vocab_size + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+            p = tl.exp(target / t - tl.load(log_norms_ptr + row))
+            q = tl.exp(draft / t - tl.load(draft_log_norms_ptr + seq * k + position))
+            residual = tl.maximum(p - q, 0.0)
+            u0, u1, u2, u3 = tl.rand4x(seed, row * vocab_size + tile * BLOCK + tl.arange(0, BLOCK // 4))
+            uniform = tl.reshape(tl.join(tl.join(u0, u1), tl.join(u2, u3)), [BLOCK])
+            gumbel = -tl.log(-tl.log(tl.maximum(uniform, 1e-20)))
+            noisy = tl.where(residual > 0.0, tl.log(residual) + gumbel, float("-inf"))
+            gumbel_max, gumbel_index = tl.max(noisy, axis=0, return_indices=True)
+            partial = seq * tiles + tile
+            tl.store(norm_ptr + partial, tl.sum(residual, axis=0))
+            tl.store(gumbel_max_ptr + partial, gumbel_max)
+            tl.store(gumbel_index_ptr + partial, gumbel_index + tile * BLOCK)
+
+    @triton.jit
+    def _residual_rows_kernel(residual_ptr, norm_ptr, gumbel_max_ptr, gumbel_index_ptr, tokens_ptr, out_ptr, k, tiles, BLOCK: tl.constexpr):
+        """Stage 5 of fused_reject: the residual's draw from the tile with the largest noisy max, or,
+        if the residual is 0 everywhere (q >= p), stage 2's sample from p at that position."""
+        seq = tl.program_id(0)
+        position = tl.load(residual_ptr + seq)
+        if position >= 0:
+            offsets = tl.arange(0, BLOCK)
+            mask = offsets < tiles
+            partials = seq * tiles + offsets
+            norm = tl.sum(tl.load(norm_ptr + partials, mask=mask, other=0.0), axis=0)
+            _, best = tl.max(tl.load(gumbel_max_ptr + partials, mask=mask, other=float("-inf")), axis=0, return_indices=True)
+            row = seq * (k + 1) + position
+            token = tl.where(norm > 0.0, tl.load(gumbel_index_ptr + seq * tiles + best).to(tl.int64), tl.load(tokens_ptr + row))
+            tl.store(out_ptr + row, token)
+
+
 # Tile width and warps per program of fused_sample's first kernel; the environment overrides are for bench_sampler.py.
 SAMPLE_BLOCK = int(os.environ.get("NANOVLLM_SAMPLE_BLOCK", "1024"))
 SAMPLE_WARPS = int(os.environ.get("NANOVLLM_SAMPLE_WARPS", "4"))
+TRITON_REJECTION = os.environ.get("NANOVLLM_TRITON_REJECTION", "1") != "0"    # 0: RejectionSampler keeps its compiled torch path on the GPU too (for A/B runs)
 
 
 def fused_sample(logits: torch.Tensor, temperatures: torch.Tensor, block: int = SAMPLE_BLOCK, num_warps: int = SAMPLE_WARPS):
@@ -155,6 +288,56 @@ def fused_sample(logits: torch.Tensor, temperatures: torch.Tensor, block: int = 
     return tokens, log_norms
 
 
+def fused_reject(logits: torch.Tensor, temperatures: torch.Tensor, draft_token_ids: torch.Tensor, token_index: torch.Tensor | None = None,
+                 num_drafts: torch.Tensor | None = None, draft_logits: torch.Tensor | None = None, draft_log_norms: torch.Tensor | None = None,
+                 block: int = SAMPLE_BLOCK, num_warps: int = SAMPLE_WARPS) -> torch.Tensor:
+    """What RejectionSampler.torch_forward computes (same arguments and output, same distribution),
+    as Triton kernels: stage 1 and 2 are fused_sample's two kernels over the batch_size * (k + 1)
+    rows, one read of the logits giving every row's argmax, log-sum-exp and Gumbel sample (with
+    one-hot drafts, the sample leaves out the row's draft, which is the draw after a rejection);
+    stage 3, one program per sequence, decides the drafts and writes the output row; with drafts
+    sampled from q, stages 4 and 5 read the target and draft rows at a rejected position once more
+    to draw from the residual max(0, p - q). The compiled torch version gathers the logits, reads
+    them for the log-sum-exp and the argmax, and softmaxes the row after the accepted drafts:
+    470 / 735 us per call at batch 32 with k = 4 one-hot / sampled (A40 job 996212)."""
+    batch_size, k = draft_token_ids.shape
+    vocab_size = logits.size(-1)
+    rows, tiles = batch_size * (k + 1), triton.cdiv(vocab_size, block)
+    ragged, one_hot = token_index is not None, draft_logits is None
+    device = logits.device
+    logits, draft_token_ids = logits.contiguous(), draft_token_ids.contiguous()
+    row_temperatures = temperatures.repeat_interleave(k + 1)
+    if ragged:
+        token_index, num_drafts = token_index.contiguous(), num_drafts.contiguous()
+    else:
+        token_index = num_drafts = draft_token_ids    # not read
+    if one_hot:
+        draft_logits = draft_log_norms = residual = logits    # not read
+    else:
+        draft_logits, draft_log_norms = draft_logits.contiguous(), draft_log_norms.float().contiguous()
+        residual = torch.empty(batch_size, device=device, dtype=torch.int32)
+    partials = [torch.empty(rows, tiles, device=device, dtype=dtype)
+                for dtype in (torch.float32, torch.int32, torch.float32, torch.float32, torch.float32, torch.int32)]
+    tokens = torch.empty(rows, device=device, dtype=torch.int64)
+    log_norms = torch.empty(rows, device=device, dtype=torch.float32)
+    out = torch.empty(batch_size, k + 1, device=device, dtype=torch.int64)
+    # Two seeds from torch's CPU generator (torch.manual_seed fixes the outcome). The acceptance uniforms get their own seed:
+    # with the noise seed, the uniform at counter seq * KP + j would equal the first row's Gumbel noise at that counter.
+    noise_seed, accept_seed = torch.randint(0, 2**31 - 1, (2,), dtype=torch.int64).tolist()
+    _reject_tiles_kernel[(rows, tiles)](logits, row_temperatures, draft_token_ids, token_index, num_drafts, *partials, vocab_size, k, tiles,
+                                        noise_seed, RAGGED=ragged, ONE_HOT=one_hot, BLOCK=block, num_warps=num_warps)
+    _sample_rows_kernel[(rows,)](row_temperatures, *partials, tokens, log_norms, tiles, BLOCK=triton.next_power_of_2(tiles))
+    _reject_accept_kernel[(batch_size,)](logits, temperatures, draft_token_ids, token_index, num_drafts, draft_logits, draft_log_norms, tokens,
+                                         log_norms, out, residual, vocab_size, k, accept_seed, RAGGED=ragged, ONE_HOT=one_hot,
+                                         KP=triton.next_power_of_2(k + 1))
+    if not one_hot:
+        residual_partials = [torch.empty(batch_size, tiles, device=device, dtype=dtype) for dtype in (torch.float32, torch.float32, torch.int32)]
+        _residual_tiles_kernel[(batch_size, tiles)](logits, temperatures, token_index, draft_logits, draft_log_norms, log_norms, residual,
+                                                    *residual_partials, vocab_size, k, tiles, noise_seed, RAGGED=ragged, BLOCK=block, num_warps=num_warps)
+        _residual_rows_kernel[(batch_size,)](residual, *residual_partials, tokens, out, k, tiles, BLOCK=triton.next_power_of_2(tiles))
+    return out
+
+
 class Sampler(nn.Module):
     """A sample from softmax(logits / temperature) per row, by the Gumbel-max trick on the logits
     (argmax(logits / T - log E), E ~ Exp(1): no softmax); the argmax where the temperature is 0.
@@ -181,12 +364,20 @@ class RejectionSampler(nn.Module):
     first rejection a token is sampled from p_i without the rejected draft; if every draft is
     accepted, a bonus token is sampled from the last position. The emitted tokens follow exactly
     the distribution that sampling one token at a time would give. Greedy rows (temperature 0)
-    keep drafts that match the argmax."""
+    keep drafts that match the argmax. On the GPU the Triton kernels of fused_reject (unless
+    NANOVLLM_TRITON_REJECTION=0); elsewhere the compiled torch version below."""
 
-    @torch.compile(dynamic=True)
     def forward(self, logits: torch.Tensor, temperatures: torch.Tensor, draft_token_ids: torch.Tensor,
                 token_index: torch.Tensor | None = None, num_drafts: torch.Tensor | None = None,
                 draft_logits: torch.Tensor | None = None, draft_log_norms: torch.Tensor | None = None):
+        if logits.is_cuda and triton is not None and TRITON_REJECTION:
+            return fused_reject(logits, temperatures, draft_token_ids, token_index, num_drafts, draft_logits, draft_log_norms)
+        return self.torch_forward(logits, temperatures, draft_token_ids, token_index, num_drafts, draft_logits, draft_log_norms)
+
+    @torch.compile(dynamic=True)
+    def torch_forward(self, logits: torch.Tensor, temperatures: torch.Tensor, draft_token_ids: torch.Tensor,
+                      token_index: torch.Tensor | None = None, num_drafts: torch.Tensor | None = None,
+                      draft_logits: torch.Tensor | None = None, draft_log_norms: torch.Tensor | None = None):
         """logits: (batch_size * (k + 1), vocab_size); draft_token_ids: (batch_size, k).
         Returns (batch_size, k + 1) token ids: the accepted drafts, one sampled token, then -1.
 

@@ -654,6 +654,26 @@ batch 8：两个采样器 GPU 时间 20.4 µs（62ddc96 是 51.0 / 55.7），墙
 - **端到端**：chat batch 32 每步 argmax 58.8 / 59.2 ms、采样 59.6 / 59.6（多 0.4–0.8；996212 是 0.6–0.7），batch 8 44.0 对 44.3，batch 1 39.0 对 39.0。吞吐采样 / argmax：chat batch 32 +5.4% / +6.1%、batch 8 +0.9%（这次接受率只涨 0.013）、batch 1 +2.9%、混合 +8.5%（接受率 0.569 对 0.548，步数 431 对 488）；T=0 对照 1120.5 对 1120.1 tok/s，token 和步数完全相同。
 - **这条线到此为止**：采样草稿的额外开销从 2.8 ms（244661，eager softmax）→ 2.0（278958）→ 0.6–1.6（281207）→ 0.4–0.8 ms（这次），占 60 ms 一步的 1%，而且剩下的能逐项对上账（4 次草稿采样 0.2 ms，拒绝采样器采样分支比 one-hot 多 0.25 ms，草稿 logits 读写）。再往下是把拒绝采样器的采样分支（728 µs，一步一次）也写成 Triton，最多再省 0.3 ms（0.5%），不值一次作业；真要省得把采样器放进 CUDA graph 把启动开销也抹掉，那是另一个工程。
 
+### 拒绝采样器也写成 Triton 核（2026-12-15）
+
+上面说拒绝采样器"不值一次作业"，是按 8B + 0.6B 草稿模型每步 60 ms 算的。EAGLE-3 头上线后，chat batch 32 一步只有 37 ms 左右，而 `RejectionSampler` 每步都要跑一次：作业 281207 的 profiler 里，batch 32、k=4 时 one-hot 草稿 GPU 455 µs（18 个 kernel），采样草稿 715 µs（15 个，其中残差那一个 328 µs）。按一步 37 ms 算是 1.2% 和 1.9%，这次把它也换成手写的 Triton 核（`fused_reject`）。
+
+- **五个核**（`nanovllm/layers/sampler.py`）：
+  1. `_reject_tiles_kernel`：和 `fused_sample` 的第一级一样，每个（行，1024 宽的片）一个 program，读一遍 logits，同时算 argmax、log-sum-exp 的两个数和 Gumbel 采样，只是行数是 batch ×（k+1）。ragged 时第 j 位的行从 `token_index` 取，超出这条序列草稿数的位置不读 logits，只写中性的部分结果。one-hot 草稿时，第 j 位的 Gumbel 采样把草稿 j 排除在外：如果草稿 j 被拒，下一个 token 应该从"去掉 d_j 的 p"里采，这个采样正好就是它；最后一位（全收时的 bonus）不排除。
+  2. `_sample_rows_kernel`：直接复用 `fused_sample` 的第二级，合并各片，得到每一行的 token（贪心行是 argmax）和 log-norm。
+  3. `_reject_accept_kernel`：每条序列一个 program，向量化处理 k 个草稿：log p(d_j) = logit/T − log-norm，采样草稿再减去 log q(d_j)；贪心行看 argmax 是否等于草稿；第一个没被接受的位置就是接受数；输出行是"接受的草稿、那一位的 token、−1"。
+  4. `_residual_tiles_kernel` 和 5. `_residual_rows_kernel`：只在草稿按 q 采样、且这条序列有草稿被拒时才干活，在被拒那一位读 target 和草稿两行，算 max(0, p − q)、它的和，以及 log(残差) + Gumbel 的最大值，从 norm(max(0, p − q)) 里采一个。噪声和第 1 个核在这一行用的相同；第 1 个核在这一行的采样（从 p 采的）只在残差处处为 0 时才用。两者互斥，所以不影响分布。
+- **和 torch 版的区别**：torch 版（Inductor 编译）要先把 logits 按 `token_index` gather 出来，log-sum-exp 和 argmax 各读一遍，再对接受数那一行做 softmax，再从 rand 生成的噪声张量里采。这里 logits 只读一遍，被拒那一位的"去掉 d_j 再采"在第一遍里就顺带采好了，不用知道哪一位被拒。
+- **开关**：GPU 上默认走 Triton 核。`NANOVLLM_TRITON_REJECTION=0` 退回编译的 torch 版，方便同一个 commit 在 A40 上做对照；CPU 上一直是 torch 版。`bench_sampler.py` 多了两行（torch 版的 one-hot 和采样），`--check` 多了一项：T=0 时两条路径输出完全一致。
+- **测试**（`tests/test_triton_rejection.py`，CPU 上在 Triton 解释器里跑，16 个，约 45 秒）：
+  - 贪心行和 torch 版逐位一致：网格、varlen、pad 三种布局，one-hot 和带 q 两种；bf16 logits 和跨片并列（第一个下标赢）。
+  - 结果确定的情况：只有草稿一个有限 logit 时 p = 1，必收；草稿是 −inf 时 p = 0，必拒，下一个 token 从剩下的里面采。ragged 那一版把行倒序存、靠 `token_index` 找。没有草稿的 ragged 序列，它补位用的"草稿"不能被排除（多个种子下两个 token 都出现）。
+  - 带 q：q = p 时必收；q 在 8 上是 one-hot、p(8) = 1/2 时一半收、被拒后从残差采到 7。另有 pad 布局一版，前面放一个会被错读的哑行。
+  - 统计：400 条序列、T=0.8，第一位 token 的频率对 p，接受率对 p(d) 或 Σmin(p, q)，被拒后的 token 对残差分布（残差为 0 的 token 一次都不能出现），全收后的 bonus 对下一位的 p，都在 4.5 个标准误内。解释器里每条序列约 13 ms，所以样本少、界宽；GPU 上 `test_sampler.py` 原有的 10 万条样本的分布测试会走这条路径。
+  - 同一个 `torch.manual_seed` 结果相同，两次调用结果不同。
+- **变异检查**：对五个核和包装函数做了 20 个变异，这组测试抓到 17 个。剩下 3 个里两个是等价的：去掉接受核里的 `& is_draft`（补位的位置 target 的 logit 是按掩码读出的 −inf，贪心也不会命中，本来就不会被接受），以及让贪心行也走残差（T=0 时 p 是 argmax 上的 one-hot，残差或回退的结果都是 argmax，只是多算一遍）。没抓到的一个是接受用的均匀数和 Gumbel 噪声共用一个种子：两者都是同一个 Philox 流在不同的计数器上，相关性在这个样本量下看不出来，所以包装函数里专门取了两个种子，代码里注明了原因。
+- **预期**（没在 A40 上量过）：第 1 个核和 `fused_sample` 的第一级同构，按作业 1275031 每行约 1.4 µs 算，batch 32、k=4 的 160 行约 225 µs，第 2、3 个核各几 µs，残差那两个核按 32 行两次读约 90 µs。one-hot 大约从 455 µs 降到 230 µs，采样草稿从 715 µs 降到 320 µs；chat batch 32 用头时每步省 0.2–0.4 ms（0.6–1.1%）。第 1 个核里一半是 Philox；贪心行和只需要 argmax 的行可以不生成噪声，等量过再看值不值得。
+
 ## EAGLE-3 草稿头（2026-11-10 加）
 
 草稿模型那条线的上限是 Qwen3-0.6B 和 8B 有多像（chat 接受率 0.42，每步还要跑 28 层）。EAGLE-3 用一个单层的"头"代替整个草稿模型：头看 target 自己的中间层隐状态来猜下一个 token，训练时就是对着 target 的输出学的，所以 chat 上的接受率高得多（RedHatAI 给的 HumanEval 平均接受长度 k=3 时 2.39、k=7 时 2.69），而且头只有一层。
