@@ -37,13 +37,14 @@ class Scheduler:
     # step_time_lines), at the KV tokens of the step being scheduled. A k with fewer than
     # MIN_STEP_TIME_SAMPLES times in its bucket, counting only those of the last STEP_TIME_MAX_AGE
     # decode steps, is proposed before any choice is made, the largest first (the first steps
-    # proposing K also measure every position's acceptance), so every k is timed and a k timed
-    # long ago (another workload) is timed again. A bucket entered while another bucket has every k
-    # timed (a batch shrinking at its tail, or growing) borrows that bucket's lines instead, for the
-    # k it has not timed itself, scaled by how its own most-timed k compares with the lender's: the
-    # first step proposes what the lender's lines choose, and the bucket times only what it chooses
-    # (BORROW_STEP_TIMES). The probe steps stay: they measure the positions
-    # above the chosen k, and their times, spread over many steps, how the time of K drafts grows.
+    # proposing K also measure every position's acceptance), so every k is timed, and a k timed
+    # long ago is timed again if it could still be the best (see RETIME_MARGIN). A bucket entered
+    # while another bucket has every k timed (a batch shrinking at its tail, or growing) borrows
+    # that bucket's lines instead, for the k it has not timed itself, scaled by how its own
+    # most-timed k compares with the lender's: the first step proposes what the lender's lines
+    # choose, and the bucket times only what it chooses (BORROW_STEP_TIMES). The probe steps stay:
+    # they measure the positions above the chosen k, and their times, spread over many steps, how
+    # the time of K drafts grows.
     # A probe that leaves the choice as it was doubles the interval to the next one, up to
     # PROBE_INTERVAL_MAX: a probe costs the time of the drafts above the choice, which mostly fail,
     # and once the choice has settled most probes change nothing. Any new choice (another bucket,
@@ -57,12 +58,21 @@ class Scheduler:
     # the step proposes the most drafts: a position that pays about as much as it costs stays
     # proposed and measured, at a cost of at most that share of the rate. A batch of b sequences
     # brings b samples per probe, and the margin shrinks with it.
+    # A k whose times have all aged out keeps them aside (the last STEP_TIME_WINDOW, as stale times):
+    # its line through them stands for it, and it is proposed to be timed again only while that line
+    # puts it within RETIME_MARGIN of the best rate. At batch 1 on code editing k = 0..3 lose 12-65%
+    # to k = 6 and timing each of them again every STEP_TIME_MAX_AGE steps was most of what k by cost
+    # still lost there; a k close enough to be chosen is still timed again. Stale lines are not
+    # scaled: the probes keep K timed and the chosen k is timed every step, so only a k far from the
+    # best runs on old times, and only a change in its times larger than its gap would matter.
     PROBE_INTERVAL_MAX = 64   # decode steps; with STEP_TIME_MAX_AGE 512, K keeps 8 times in the window
     STEP_TIME_WINDOW = 32
     MIN_STEP_TIME_SAMPLES = 2
     STEP_TIME_MAX_AGE = 512   # decode steps
     BORROW_STEP_TIMES = True
     MORE_DRAFTS_MARGIN = 0.02  # of the best rate, divided by the batch size
+    RETIME_MARGIN = 0.02       # of the best rate
+    KEEP_STALE_STEP_TIMES = True    # False: every k whose times aged out is timed again
     STEP_TIME_SMALL_BATCH = 8  # batches up to this size share a bucket: a step reads the weights once, whatever the batch (A40, 8B: 25.6 ms at batch 1, about 27 at batch 8)
 
     def __init__(self, config: Config):
@@ -93,6 +103,7 @@ class Scheduler:
         graph_sizes = cuda_graph_batch_sizes(config.max_num_seqs)
         self.step_time_buckets = [size for size in graph_sizes if size >= self.STEP_TIME_SMALL_BATCH] or graph_sizes[-1:]
         self.step_times: dict[int, list[deque[tuple[int, int, float]]]] = {}    # bucket -> per k: (decode step index, KV tokens, seconds), the last STEP_TIME_WINDOW
+        self.stale_step_times: dict[int, list[deque[tuple[int, int, float]]]] = {}    # bucket -> per k: the last STEP_TIME_WINDOW times that aged out
         self.decode_step_index = 0    # decode steps scheduled so far (unlike num_decode_steps, never reset): the clock samples age by
         # n-gram drafts are looked up on the CPU here, or with async scheduling, where the in-flight
         # step's tokens are only on the GPU, by the model runner there (ModelRunner.propose_ngram).
@@ -238,6 +249,7 @@ class Scheduler:
         bucket = self.step_time_bucket(batch_size)
         if bucket not in self.step_times:
             self.step_times[bucket] = [deque(maxlen=self.STEP_TIME_WINDOW) for _ in range(self.num_speculative_tokens + 1)]
+            self.stale_step_times[bucket] = [deque(maxlen=self.STEP_TIME_WINDOW) for _ in range(self.num_speculative_tokens + 1)]
         return self.step_times[bucket]
 
     def record_step_time(self, batch_size: int, num_drafts: int, kv_tokens: int, seconds: float):
@@ -245,7 +257,7 @@ class Scheduler:
         cached tokens in all, took this long (see LLMEngine.time_decode_step)."""
         self.step_time_table(batch_size)[num_drafts].append((self.decode_step_index, kv_tokens, seconds))
 
-    def step_time_lines(self, times: list[deque[tuple[int, int, float]]]) -> list[tuple[float, float]]:
+    def step_time_lines(self, times: list[deque[tuple[int, int, float]] | list[tuple[int, int, float]]]) -> list[tuple[float, float]]:
         """Per k: (c_k, s_k), the step time of k drafts at x KV tokens being c_k + s_k * x seconds.
         The slope is fitted by least squares to how each k's own times moved with x: one line per
         k, with a common slope, or with a separate draft model a slope a + b * k (each draft reads
@@ -278,35 +290,43 @@ class Scheduler:
             lines.append((median_low([t - slope * x for _, x, t in samples]) if samples else 0.0, slope))
         return lines
 
-    def drop_old_step_times(self, times: list[deque[tuple[int, int, float]]]):
+    def drop_old_step_times(self, bucket: int):
+        """Moves the bucket's times older than STEP_TIME_MAX_AGE decode steps to its stale times
+        (drops them, without KEEP_STALE_STEP_TIMES)."""
         oldest = self.decode_step_index - self.STEP_TIME_MAX_AGE
-        for samples in times:
+        for samples, stale in zip(self.step_times[bucket], self.stale_step_times[bucket]):
             while samples and samples[0][0] < oldest:
-                samples.popleft()
+                sample = samples.popleft()
+                if self.KEEP_STALE_STEP_TIMES:
+                    stale.append(sample)
 
     def step_time_lender(self, bucket: int) -> list[deque[tuple[int, int, float]]] | None:
         """The step times of the nearest bucket with every k timed, if any (the larger of two as
         near; asked for a bucket that has not timed every k itself)."""
         for other in sorted(self.step_times, key=lambda size: (abs(size - bucket), -size)):
             times = self.step_times[other]
-            self.drop_old_step_times(times)
+            self.drop_old_step_times(other)
             if all(len(samples) >= self.MIN_STEP_TIME_SAMPLES for samples in times):
                 return times
         return None
 
     def num_drafts_by_cost(self, batch_size: int, kv_tokens: int) -> int:
         """The number of drafts with the most expected tokens per second at this batch size and
-        this many KV tokens, by the bucket's lines, borrowed for the k it has not timed yet (see
-        BORROW_STEP_TIMES), or without a lender the largest k still to be timed (see
-        STEP_TIME_WINDOW). Of the k within MORE_DRAFTS_MARGIN / batch_size of the best, the most
-        drafts."""
+        this many KV tokens, by the bucket's lines: for a k whose times aged out, the line through
+        its stale times as well; for a k never timed, borrowed (see BORROW_STEP_TIMES), or without a
+        lender the largest such k, to be timed (see STEP_TIME_WINDOW). A k on stale times within
+        RETIME_MARGIN of the best is timed again first, the largest. Otherwise, of the k within
+        MORE_DRAFTS_MARGIN / batch_size of the best, the most drafts."""
+        bucket = self.step_time_bucket(batch_size)
         times = self.step_time_table(batch_size)
-        self.drop_old_step_times(times)
+        self.drop_old_step_times(bucket)
         untimed = [k for k, samples in enumerate(times) if len(samples) < self.MIN_STEP_TIME_SAMPLES]
-        lender = self.step_time_lender(self.step_time_bucket(batch_size)) if untimed and self.BORROW_STEP_TIMES else None
+        stale = [k for k in untimed if len(self.stale_step_times[bucket][k]) + len(times[k]) >= self.MIN_STEP_TIME_SAMPLES]
+        untimed = [k for k in untimed if k not in stale]
+        lender = self.step_time_lender(bucket) if untimed and self.BORROW_STEP_TIMES else None
         if untimed and lender is None:
             return max(untimed)
-        lines = self.step_time_lines(times)
+        lines = self.step_time_lines([[*self.stale_step_times[bucket][k], *samples] if k in stale else samples for k, samples in enumerate(times)])
         if untimed:
             borrowed = self.step_time_lines(lender)
             anchor = max(range(len(times)), key=lambda k: (len(times[k]), k))    # this bucket's most-timed k
@@ -323,6 +343,9 @@ class Scheduler:
                 expected += self.acceptance[k]    # position k is accepted only with the k - 1 before it: the rates add up to the expected accepted drafts
             seconds = base + slope * kv_tokens
             rates.append(expected / seconds if seconds > 0 else math.inf)
+        retime = [k for k in stale if rates[k] >= max(rates) * (1 - self.RETIME_MARGIN)]
+        if retime:
+            return max(retime)
         least = max(rates) * (1 - self.MORE_DRAFTS_MARGIN / batch_size)
         return max(k for k, rate in enumerate(rates) if rate >= least)
 

@@ -143,6 +143,7 @@ def make_engine(num_blocks, block_size, max_num_seqs, max_num_batched_tokens, as
             if last[0] or previous is None or previous[0] or (batch_size, num_drafts, kv_tokens, seconds) != last[1:]:
                 raise Violation(f"step time {(batch_size, num_drafts, kv_tokens, seconds)} recorded after results {previous}, {last}")
             model.num_recorded_step_times += 1
+            model.recorded_step_times.add((engine.scheduler.decode_step_index, num_drafts, kv_tokens, seconds))
             record(batch_size, num_drafts, kv_tokens, seconds)
 
         def checked_choice(batch_size, kv_tokens):
@@ -478,6 +479,7 @@ class FakeModel:
         self.cost_probe_interval = None  # by cost: steps without a probe before the next one (PROBE_INTERVAL at first)
         self.last_cost_choice = None     # ... and the choice of the last step scheduled by cost
         self.num_decode_after_decode = self.num_recorded_step_times = 0
+        self.recorded_step_times = set()    # (decode step index, drafts, KV tokens, seconds) of every step time the engine recorded
         self.num_device_ngram_steps = 0    # decode steps whose n-gram drafts were looked up on the device
 
     def step_cost(self, seqs, is_prefill):
@@ -637,23 +639,39 @@ class FakeModel:
 
     def check_k_by_cost(self, scheduler, batch_size, kv_tokens, k):
         """The scheduler's choice by cost, against its step times recomputed here in exact
-        arithmetic: the largest k with too few times, or else the largest k whose expected tokens
-        per time unit at kv_tokens, by the lines through the times (Scheduler.step_time_lines,
-        fitted here as a least-squares problem of its own), are within MORE_DRAFTS_MARGIN /
-        batch_size of the best's, to rounding."""
+        arithmetic: the largest k with too few times, recent or aged out, or else, by the lines
+        through the times (Scheduler.step_time_lines, fitted here as a least-squares problem of its
+        own; for a k with too few recent times, through its stale times as well), the largest k on
+        stale times whose expected tokens per time unit at kv_tokens are within RETIME_MARGIN of the
+        best's, or else the largest k within MORE_DRAFTS_MARGIN / batch_size of the best's, to
+        rounding. The times kept are times the engine recorded for that k: the recent ones from the
+        last STEP_TIME_MAX_AGE decode steps, the stale ones older, in order, at most
+        STEP_TIME_WINDOW, and none without KEEP_STALE_STEP_TIMES."""
         K = self.num_speculative_tokens
         # The simulated batches never exceed 8 sequences: one bucket, the largest CUDA graph up to 8.
         if scheduler.max_num_seqs > 8 or list(scheduler.step_times) != [scheduler.max_num_seqs]:
             raise Violation(f"step times kept for buckets {list(scheduler.step_times)}")
         table = scheduler.step_times[scheduler.max_num_seqs]
-        if any(index < scheduler.decode_step_index - scheduler.STEP_TIME_MAX_AGE for samples in table for index, _, _ in samples):
+        stale_table = scheduler.stale_step_times[scheduler.max_num_seqs]
+        oldest = scheduler.decode_step_index - scheduler.STEP_TIME_MAX_AGE
+        if any(index < oldest for samples in table for index, _, _ in samples):
             raise Violation(f"step times older than {scheduler.STEP_TIME_MAX_AGE} decode steps kept: {table} at step {scheduler.decode_step_index}")
+        if any(index >= oldest for samples in stale_table for index, _, _ in samples) or any(len(samples) > scheduler.STEP_TIME_WINDOW for samples in stale_table):
+            raise Violation(f"stale step times {stale_table} at step {scheduler.decode_step_index} (window {scheduler.STEP_TIME_WINDOW})")
+        if not scheduler.KEEP_STALE_STEP_TIMES and any(stale_table):
+            raise Violation(f"stale step times kept: {stale_table}")
+        for j in range(K + 1):
+            indexes = [index for index, _, _ in [*stale_table[j], *table[j]]]
+            if indexes != sorted(indexes) or any((index, j, x, t) not in self.recorded_step_times for index, x, t in [*stale_table[j], *table[j]]):
+                raise Violation(f"step times of {j} drafts {list(stale_table[j])} + {list(table[j])} not as recorded")
         untimed = [j for j in range(K + 1) if len(table[j]) < scheduler.MIN_STEP_TIME_SAMPLES]
-        if untimed:
-            if k != max(untimed):
-                raise Violation(f"{k} drafts chosen, {max(untimed)} still to be timed: {table}")
+        stale = [j for j in untimed if len(stale_table[j]) + len(table[j]) >= scheduler.MIN_STEP_TIME_SAMPLES]
+        never = [j for j in untimed if j not in stale]
+        if never:
+            if k != max(never):
+                raise Violation(f"{k} drafts chosen, {max(never)} still to be timed: {table}, stale {stale_table}")
             return
-        times = [[(Fraction(x), Fraction(t)) for _, x, t in samples] for samples in table]
+        times = [[(Fraction(x), Fraction(t)) for _, x, t in ([*stale_table[j], *samples] if j in stale else samples)] for j, samples in enumerate(table)]
         slopes = fit_slopes(times, self.separate_draft_model)
         rates, expected = [], 1.0
         for j in range(K + 1):
@@ -663,8 +681,17 @@ class FakeModel:
             if seconds <= 0:    # a decode step attends to every prompt: the line is above 0 there
                 raise Violation(f"{j} drafts take {seconds} at {kv_tokens} KV tokens by the step times {table}")
             rates.append(Fraction(expected) / seconds)
-        least = max(rates) * (1 - Fraction(scheduler.MORE_DRAFTS_MARGIN) / batch_size)
         rounding = Fraction(1, 10 ** 9)
+        retime_least = max(rates) * (1 - Fraction(scheduler.RETIME_MARGIN))
+        if any(abs(rates[j] - retime_least) <= retime_least * rounding for j in stale):
+            return    # on the edge, to rounding: either way
+        retime = [j for j in stale if rates[j] > retime_least]
+        if retime:
+            if k != max(retime):
+                raise Violation(f"{k} drafts chosen at batch {batch_size} and {kv_tokens} KV tokens, {max(retime)} to be timed again: rates {[float(r) for r in rates]}, "
+                                f"stale {stale}, retime margin {scheduler.RETIME_MARGIN}, step times {table}, stale {stale_table}")
+            return
+        least = max(rates) * (1 - Fraction(scheduler.MORE_DRAFTS_MARGIN) / batch_size)
         if rates[k] < least * (1 - rounding) or any(rate > least * (1 + rounding) for rate in rates[k + 1:]):
             raise Violation(f"{k} drafts chosen at batch {batch_size} and {kv_tokens} KV tokens, rates {[float(r) for r in rates]}, "
                             f"margin {scheduler.MORE_DRAFTS_MARGIN}, acceptance {scheduler.acceptance[1:]}, step times {table}")
@@ -1080,6 +1107,8 @@ def set_step_costs(engine, rng):
     scheduler.STEP_TIME_MAX_AGE = rng.randint(2, 40)
     scheduler.PROBE_INTERVAL_MAX = rng.randint(1, 40)
     scheduler.MORE_DRAFTS_MARGIN = rng.choice([0.0, Scheduler.MORE_DRAFTS_MARGIN, rng.uniform(0, 0.5)])
+    scheduler.RETIME_MARGIN = rng.choice([0.0, Scheduler.RETIME_MARGIN, rng.uniform(0, 0.5), 1.0])
+    scheduler.KEEP_STALE_STEP_TIMES = rng.random() < 0.75
     engine.model_runner.decode_cost = (rng.randint(0, 200), rng.choice([0, rng.randint(1, 2000)]), rng.randint(1, scheduler.num_speculative_tokens + 1),
                                        rng.choice([0, rng.randint(1, 40)]), rng.choice([0, rng.randint(1, 40)]))
     engine.model_runner.pause = (rng.choice([0, rng.randint(2, 9)]), rng.randint(1, 5000))

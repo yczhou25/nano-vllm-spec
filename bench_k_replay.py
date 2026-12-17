@@ -8,8 +8,9 @@ there is drawn once, so two runs differ only by the numbers of drafts they chose
 --batch-size at a time, each prompt --prompt-tokens long and generating up to --max-tokens.
 
 It runs fixed k = 0..K; k by cost as in A40 job 1770341 (a probe every 16 steps, every bucket timing
-every k itself), with the probe backoff, with the backoff and the lines borrowed between buckets, and
-with near ties going to more drafts as well (the default); and an oracle that knows the step times and
+every k itself), with the probe backoff, with the backoff and the lines borrowed between buckets, with
+near ties going to more drafts as well, and with the times that aged out kept as stale times, a k on
+them timed again only near the best (the default); and an oracle that knows the step times and
 rates (no timing steps, no probes). So the cost of the timing and probe steps can be read off, and
 changes to them tried, without a GPU. --decompose adds the default with the true acceptance rates in
 place of the measured ones, and with step times that never age. The time model only holds near the
@@ -73,7 +74,7 @@ class Oracle(Scheduler):
         return max(range(len(rates)), key=lambda k: (rates[k], -k))
 
 
-def replay(acceptance, lines, k, by_cost, args, probe_interval_max=None, borrow=True, margin=None, oracle=False, true_acceptance=False, max_age=None):
+def replay(acceptance, lines, k, by_cost, args, probe_interval_max=None, borrow=True, margin=None, stale=True, oracle=False, true_acceptance=False, max_age=None):
     """Simulated seconds and tokens of the whole run, and decode steps by k."""
     rng = random.Random(args.seed)
     Sequence.block_size = 256
@@ -88,6 +89,7 @@ def replay(acceptance, lines, k, by_cost, args, probe_interval_max=None, borrow=
     if max_age is not None:
         scheduler.STEP_TIME_MAX_AGE = max_age
     scheduler.BORROW_STEP_TIMES = borrow
+    scheduler.KEEP_STALE_STEP_TIMES = stale
     scheduler.true_acceptance = acceptance
     if oracle:
         scheduler.true_lines, scheduler.true_acceptance = lines, acceptance
@@ -146,10 +148,11 @@ def main():
     acceptance, lines = read_row(args.file, args.row)
     K = len(acceptance)
     runs = [(f"fixed k={k}", {"k": k, "by_cost": False}) for k in range(K + 1)]
-    runs += [("cost, probe every 16", {"k": K, "by_cost": True, "probe_interval_max": 16, "borrow": False, "margin": 0.0}),
-             (f"cost, probe backoff to {Scheduler.PROBE_INTERVAL_MAX}", {"k": K, "by_cost": True, "borrow": False, "margin": 0.0}),
-             ("cost, backoff, borrowed lines", {"k": K, "by_cost": True, "margin": 0.0}),
-             ("cost, + near ties to more drafts", {"k": K, "by_cost": True}),
+    runs += [("cost, probe every 16", {"k": K, "by_cost": True, "probe_interval_max": 16, "borrow": False, "margin": 0.0, "stale": False}),
+             (f"cost, probe backoff to {Scheduler.PROBE_INTERVAL_MAX}", {"k": K, "by_cost": True, "borrow": False, "margin": 0.0, "stale": False}),
+             ("cost, backoff, borrowed lines", {"k": K, "by_cost": True, "margin": 0.0, "stale": False}),
+             ("cost, + near ties to more drafts", {"k": K, "by_cost": True, "stale": False}),
+             ("cost, + stale times kept", {"k": K, "by_cost": True}),
              ("oracle (no timing, no probes)", {"k": K, "by_cost": True, "oracle": True})]
     if args.decompose:
         runs += [("default, true acceptance", {"k": K, "by_cost": True, "true_acceptance": True}),

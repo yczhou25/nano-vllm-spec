@@ -136,12 +136,87 @@ def test_the_window_keeps_the_last_times():
     assert scheduler.num_drafts_by_cost(1, 0) == 4
 
 
-def test_old_times_are_taken_again():
+def test_old_times_are_taken_again_only_where_they_could_still_win():
     # Step times change as the contexts grow or the workload changes: a k whose times are all older
-    # than STEP_TIME_MAX_AGE decode steps is proposed again, MIN_STEP_TIME_SAMPLES times.
-    scheduler = make_scheduler(1, min_samples=1, max_age=6)
-    ks = [decode(scheduler, 4, [10, 30, 30, 30, 11]) for _ in range(16)]
-    assert ks == [4, 3, 2, 1, 0, 4, 4, 4, 4, 3, 2, 1, 0, 4, 4, 4]
+    # than STEP_TIME_MAX_AGE decode steps is proposed again, MIN_STEP_TIME_SAMPLES times, if the
+    # line through its old (stale) times puts it within RETIME_MARGIN of the best. Every draft is
+    # accepted: 5 tokens in 11 ms beat 1 in 10 and 2 to 4 in 30 by far, and none of those is timed
+    # again; 4 in 8.9 ms is 1.1% behind, and k = 3 is.
+    def run(step_ms, keep_stale=True):
+        scheduler = make_scheduler(1, min_samples=1, max_age=6)
+        scheduler.KEEP_STALE_STEP_TIMES = keep_stale
+        return [decode(scheduler, 4, step_ms) for _ in range(18)]
+
+    assert run([10, 30, 30, 30, 11]) == [4, 3, 2, 1, 0] + [4] * 13
+    assert run([10, 30, 30, 8.9, 11]) == [4, 3, 2, 1, 0, 4, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4, 3]
+    # Without the stale times, every k is timed again, the largest first.
+    assert run([10, 30, 30, 30, 11], keep_stale=False) == [4, 3, 2, 1, 0, 4, 4, 4, 4, 3, 2, 1, 0, 4, 4, 4, 4, 3]
+
+
+def test_stale_times_keep_the_last_window_in_order():
+    scheduler = make_scheduler(1, window=3, max_age=6)
+    scheduler.acceptance[1:] = [0.5] * K
+    fill(scheduler, 1, [10, 30, 30, 30, 50])
+    scheduler.decode_step_index += 7
+    assert scheduler.num_drafts_by_cost(1, 0) == 0    # every k on stale times: 1/10 against 3/50, k = 0 timed again
+    fill(scheduler, 1, [11, 31, 31, 31, 51])
+    scheduler.decode_step_index += 7
+    assert scheduler.num_drafts_by_cost(1, 0) == 0
+    assert all(not samples for samples in scheduler.step_times[8])
+    assert [[t for _, _, t in samples] for samples in scheduler.stale_step_times[8]] == [[0.010, 0.011, 0.011], [0.030, 0.031, 0.031], [0.030, 0.031, 0.031], [0.030, 0.031, 0.031], [0.050, 0.051, 0.051]]
+
+
+def test_the_retime_margin_does_not_shrink_with_the_batch():
+    # Every k on stale times, k = 1 1.5% behind k = 0 (2 tokens in 20.3 ms against 1 in 10): at
+    # batch 4 it is outside the near-tie margin (2% / 4) but inside RETIME_MARGIN, so it is timed
+    # again.
+    scheduler = make_scheduler(1, max_age=6)
+    scheduler.acceptance[1:] = [1.0, 0.0, 0.0, 0.0]
+    fill(scheduler, 4, [10, 20.3, 60, 60, 60])
+    scheduler.decode_step_index += 7
+    assert scheduler.num_drafts_by_cost(4, 0) == 1
+    scheduler.RETIME_MARGIN = 0.0
+    assert scheduler.num_drafts_by_cost(4, 0) == 0
+
+
+def test_the_retime_margin_is_taken_from_the_best_rate_of_all():
+    # k = 0 and k = 4 on stale times, k = 1..3 timed recently. k = 0 is the best (1/10); k = 4 at
+    # 2/39.6 beats every recent k but is far from k = 0, so it is not timed again.
+    scheduler = make_scheduler(1, max_age=6)
+    scheduler.acceptance[1:] = [1.0, 0.0, 0.0, 0.0]
+    fill(scheduler, 1, [10, 40, 60, 60, 39.6])
+    scheduler.decode_step_index += 7
+    for k, ms in enumerate([40, 60, 60], 1):
+        for _ in range(2):
+            scheduler.record_step_time(1, k, 0, ms / 1000)
+    assert scheduler.num_drafts_by_cost(1, 0) == 0
+
+
+def test_a_k_on_stale_times_counts_its_recent_times_too():
+    # k = 0 aged out at 10 and 40 ms and was timed once since, at 40: its line goes through all
+    # three (the low median 40), not the stale two alone (10, which would make it the best).
+    scheduler = make_scheduler(1, min_samples=3, max_age=6)
+    scheduler.acceptance[1:] = [1.0, 0.0, 0.0, 0.0]
+    scheduler.record_step_time(1, 0, 0, 0.010)
+    scheduler.record_step_time(1, 0, 0, 0.040)
+    scheduler.decode_step_index += 7
+    scheduler.record_step_time(1, 0, 0, 0.040)
+    for k, ms in enumerate([30, 60, 60, 60], 1):
+        for _ in range(3):
+            scheduler.record_step_time(1, k, 0, ms / 1000)
+    assert scheduler.num_drafts_by_cost(1, 0) == 1    # 2/30 against 1/40
+
+
+def test_a_k_on_stale_times_is_judged_by_its_own_line_before_any_borrowed_one():
+    scheduler = make_scheduler(1, max_num_seqs=32, max_age=6)
+    scheduler.acceptance[1:] = [1.0] * K
+    fill(scheduler, 16, [10, 60, 60, 60, 60])    # k = 0 by bucket 16's times (1/10 against 2/60) ...
+    scheduler.decode_step_index += 7             # ... which age out
+    fill(scheduler, 32, [60, 10, 60, 60, 60])    # k = 1 by bucket 32's, which could lend them
+    assert scheduler.num_drafts_by_cost(16, 0) == 0
+    scheduler.KEEP_STALE_STEP_TIMES = False      # the times that aged out, gone: bucket 32's lines
+    scheduler.stale_step_times[16] = [type(samples)(maxlen=samples.maxlen) for samples in scheduler.stale_step_times[16]]
+    assert scheduler.num_drafts_by_cost(16, 0) == 1
 
 
 def test_batch_sizes_share_a_bucket_by_cuda_graph():
