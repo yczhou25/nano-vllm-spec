@@ -76,16 +76,20 @@ if triton is not None:
         mask = offsets < vocab_size
         logits = tl.load(logits_ptr + row * vocab_size + offsets, mask=mask, other=float("-inf")).to(tl.float32)
         greedy_max, greedy_index = tl.max(logits, axis=0, return_indices=True)
-        temperature = tl.maximum(tl.load(temperatures_ptr + row), 1e-10)
-        scaled = logits / temperature
+        temperature = tl.load(temperatures_ptr + row)
+        scaled = logits / tl.maximum(temperature, 1e-10)
         scaled_max = tl.max(scaled, axis=0)
         scaled_sum = tl.sum(tl.exp(scaled - tl.where(scaled_max == float("-inf"), 0.0, scaled_max)), axis=0)
-        # One Philox call gives four uniforms (tl.rand keeps one of them and was ~half of this kernel, A40 job 996212):
-        # the tile's four quarters take u0..u3 of the same BLOCK / 4 counters, which no other tile or row uses.
-        u0, u1, u2, u3 = tl.rand4x(seed, row * vocab_size + tile * BLOCK + tl.arange(0, BLOCK // 4))
-        uniform = tl.reshape(tl.join(tl.join(u0, u1), tl.join(u2, u3)), [BLOCK])
-        gumbel = -tl.log(-tl.log(tl.maximum(uniform, 1e-20)))
-        gumbel_max, gumbel_index = tl.max(tl.where(mask, scaled + gumbel, float("-inf")), axis=0, return_indices=True)
+        # A greedy row (temperature 0) takes the greedy token in stage 2 and draws no noise: the
+        # branch is the same for the whole program, and its sample partials are the greedy ones.
+        gumbel_max, gumbel_index = scaled_max, greedy_index
+        if temperature != 0.0:
+            # One Philox call gives four uniforms (tl.rand keeps one of them and was ~half of this kernel, A40 job 996212):
+            # the tile's four quarters take u0..u3 of the same BLOCK / 4 counters, which no other tile or row uses.
+            u0, u1, u2, u3 = tl.rand4x(seed, row * vocab_size + tile * BLOCK + tl.arange(0, BLOCK // 4))
+            uniform = tl.reshape(tl.join(tl.join(u0, u1), tl.join(u2, u3)), [BLOCK])
+            gumbel = -tl.log(-tl.log(tl.maximum(uniform, 1e-20)))
+            gumbel_max, gumbel_index = tl.max(tl.where(mask, scaled + gumbel, float("-inf")), axis=0, return_indices=True)
         partial = row * tiles + tile
         tl.store(greedy_max_ptr + partial, greedy_max)
         tl.store(greedy_index_ptr + partial, greedy_index + tile * BLOCK)
@@ -143,15 +147,18 @@ if triton is not None:
         mask = offsets < tl.where(position <= num_drafts, vocab_size, 0)    # a ragged sequence's positions after its drafts: no read, neutral partials
         logits = tl.load(logits_ptr + source * vocab_size + offsets, mask=mask, other=float("-inf")).to(tl.float32)
         greedy_max, greedy_index = tl.max(logits, axis=0, return_indices=True)
-        scaled = logits / tl.maximum(tl.load(temperatures_ptr + row), 1e-10)
+        temperature = tl.load(temperatures_ptr + row)
+        scaled = logits / tl.maximum(temperature, 1e-10)
         scaled_max = tl.max(scaled, axis=0)
         scaled_sum = tl.sum(tl.exp(scaled - tl.where(scaled_max == float("-inf"), 0.0, scaled_max)), axis=0)
-        u0, u1, u2, u3 = tl.rand4x(seed, row * vocab_size + tile * BLOCK + tl.arange(0, BLOCK // 4))
-        uniform = tl.reshape(tl.join(tl.join(u0, u1), tl.join(u2, u3)), [BLOCK])
-        gumbel = -tl.log(-tl.log(tl.maximum(uniform, 1e-20)))
-        if ONE_HOT:
-            mask = mask & (offsets != tl.load(draft_ids_ptr + seq * k + position, mask=position < num_drafts, other=-1))
-        gumbel_max, gumbel_index = tl.max(tl.where(mask, scaled + gumbel, float("-inf")), axis=0, return_indices=True)
+        gumbel_max, gumbel_index = scaled_max, greedy_index    # a greedy row: no noise (see _sample_tiles_kernel); its token after a rejection is the greedy one
+        if temperature != 0.0:
+            u0, u1, u2, u3 = tl.rand4x(seed, row * vocab_size + tile * BLOCK + tl.arange(0, BLOCK // 4))
+            uniform = tl.reshape(tl.join(tl.join(u0, u1), tl.join(u2, u3)), [BLOCK])
+            gumbel = -tl.log(-tl.log(tl.maximum(uniform, 1e-20)))
+            if ONE_HOT:
+                mask = mask & (offsets != tl.load(draft_ids_ptr + seq * k + position, mask=position < num_drafts, other=-1))
+            gumbel_max, gumbel_index = tl.max(tl.where(mask, scaled + gumbel, float("-inf")), axis=0, return_indices=True)
         partial = row * tiles + tile
         tl.store(greedy_max_ptr + partial, greedy_max)
         tl.store(greedy_index_ptr + partial, greedy_index + tile * BLOCK)

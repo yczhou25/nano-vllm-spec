@@ -98,3 +98,35 @@ def test_samplers_dispatch_to_the_kernels_on_the_gpu_and_torch_elsewhere():
     sampled = Sampler()(logits, temperatures)
     assert sampled.shape == (6,) and sampled.dtype == torch.int64
     assert torch.equal(sampled[temperatures == 0], logits.argmax(dim=-1)[temperatures == 0])
+
+
+def stage1_partials(kernel, logits, row_temperatures, seed, block, *extra, **constants):
+    """The six stage-1 partials (greedy max and index, scaled max and sum, sample max and index)
+    of _sample_tiles_kernel or _reject_tiles_kernel (extra: its draft and layout arguments)."""
+    rows, vocab_size = logits.shape
+    tiles = -(-vocab_size // block)
+    partials = [torch.empty(rows, tiles, device=DEVICE, dtype=dtype) for dtype in (torch.float32, torch.int32, torch.float32, torch.float32, torch.float32, torch.int32)]
+    sizes = (vocab_size, *extra[3:], tiles, seed)
+    kernel[(rows, tiles)](logits, row_temperatures, *extra[:3], *partials, *sizes, BLOCK=block, **constants)
+    return partials
+
+
+@pytest.mark.parametrize("kernel", ["sample", "reject"])
+def test_a_greedy_row_draws_no_noise(kernel):
+    # Stage 1 draws the Gumbel noise only for rows with a temperature: a greedy row's sample
+    # partials are its greedy ones (index) and its scaled max, whatever the seed, while a sampled
+    # row's change with the seed. Stage 2 takes the greedy token for a greedy row either way.
+    from nanovllm.layers import sampler
+    logits = rows_of(4, 40)
+    logits[0] = torch.arange(40, device=DEVICE) * 1e-12    # scaled by 1 / 1e-10, 0..3.9: noise added would move the max and its index
+    temperatures = torch.tensor([0.0, 0.8, 0.0, 1.0], device=DEVICE)
+    if kernel == "sample":
+        run = lambda seed: stage1_partials(sampler._sample_tiles_kernel, logits, temperatures, seed, 8)
+    else:    # two sequences, one draft each: rows (sequence, position) 0..3
+        drafts = torch.tensor([[3], [5]], device=DEVICE)
+        run = lambda seed: stage1_partials(sampler._reject_tiles_kernel, logits, temperatures, seed, 8, drafts, drafts, drafts, 1, RAGGED=False, ONE_HOT=True)
+    first, second = run(1), run(2)
+    greedy = temperatures == 0
+    for partials in (first, second):
+        assert torch.equal(partials[4][greedy], partials[2][greedy]) and torch.equal(partials[5][greedy], partials[1][greedy])
+    assert not torch.equal(first[5][~greedy], second[5][~greedy]) or not torch.equal(first[4][~greedy], second[4][~greedy])
