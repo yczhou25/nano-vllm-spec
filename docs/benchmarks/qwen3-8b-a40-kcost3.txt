@@ -1,0 +1,54 @@
+# Job 1772843, 2026-12-07, 1x A40 (baseline 1050.9 tok/s, again at the end 1039.6; job 1770341: 1046.1), code e1ecb53
+# (probe backoff for cost-aware k: the interval between two full-K probes doubles from 16 to 64 while the choice
+# holds; n-gram drafts with async scheduling from d71fbec, lookup on the GPU), 48 min. Each cost-aware cell twice:
+# *_p16 with --probe-interval-max 16 (no backing off, as in job 1770341) and without the suffix the default 64.
+# Then sync against async n-gram drafts on edit batch 1 and 32 and on chat batch 32 with the threshold switch.
+# Qwen3-8B target, bf16, max_model_len 4096, TORCH_LOGS=recompiles; drafters: the EAGLE-3 head
+# RedHatAI/Qwen3-8B-speculator.eagle3, n-gram. Job script cluster/nanovllm-kcost3-a40.sbatch. Row names and
+# step_ms lines as in qwen3-8b-a40-kcost2.txt.
+# GPU tests: the 0.6B model tests 6 passed, 6 skipped; the n-gram and async tests 26 passed, 1 failed
+# (test_ngram_gpu's decode step test built its history on the CPU while the runner's tokens were on the GPU:
+# the test's own device mismatch, fixed in the test).
+# The lookup alone (ngram_drafts, k=4, max_n=4, 100 calls after 5 warm-up calls, eager), us per call,
+# GPU time between two events and CPU wall time around the same calls:
+#   batch 1:  length 1000 GPU 709.8 CPU 710.4; length 4000 GPU 763.6 CPU 763.8
+#   batch 8:  length 1000 GPU 664.9 CPU 665.3; length 4000 GPU 629.0 CPU 629.3
+#   batch 32: length 1000 GPU 689.2 CPU 689.5; length 4000 GPU 659.4 CPU 659.7
+chat32_base workload=chat drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31064 time=29.56s throughput=1050.9tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+chat32_eagle_k3 workload=chat drafter=eagle3 k=3 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31088 time=22.69s throughput=1370.4tok/s acceptance=0.397 acc_pos=0.62,0.37,0.20 k_steps=0,0,0,532 ragged=0.00 capped=0.00 recompiles=18
+chat32_eagle_cost_p16 workload=chat drafter=eagle3 k=4 async=0 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=16 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31240 time=22.30s throughput=1401.0tok/s acceptance=0.391 acc_pos=0.61,0.37,0.20,0.11 k_steps=6,6,27,435,47 ragged=0.00 capped=0.00 recompiles=23
+chat32_eagle_cost_p16 step_ms bucket=8 k0=21.2+1.409/2@4.1k k1=26.4+1.409/2@2.1k k2=27.7+1.409/2@2.1k k3=28.7+1.409/2@4.2k k4=31.2+1.409/14@4.2k
+chat32_eagle_cost_p16 step_ms bucket=16 k0=22.7+0.917/2@6.0k k1=26.6+0.917/2@5.9k k2=29.2+0.917/2@8.0k k3=31.8+0.917/32@6.3k k4=35.1+0.917/4@6.0k
+chat32_eagle_cost_p16 step_ms bucket=32 k0=27.2+0.453/2@1.4k k1=33.4+0.453/2@1.3k k2=37.0+0.453/23@6.4k k3=39.6+0.453/32@9.8k k4=46.8+0.453/28@11.8k
+chat32_eagle_cost workload=chat drafter=eagle3 k=4 async=0 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31160 time=23.49s throughput=1326.8tok/s acceptance=0.382 acc_pos=0.60,0.36,0.19,0.10 k_steps=55,6,12,460,24 ragged=0.00 capped=0.00 recompiles=23
+chat32_eagle_cost step_ms bucket=8 k0=26.8+0.115/32@2.1k k1=- k2=33.6+0.115/2@4.2k k3=34.5+0.115/2@4.1k k4=37.4+0.115/3@4.2k
+chat32_eagle_cost step_ms bucket=16 k0=20.6+1.071/2@7.8k k1=25.8+1.071/2@7.8k k2=29.2+1.071/2@7.7k k3=31.1+1.071/32@6.3k k4=34.5+1.071/4@5.9k
+chat32_eagle_cost step_ms bucket=32 k0=25.1+0.496/2@9.8k k1=33.7+0.496/2@9.7k k2=37.2+0.496/6@10.9k k3=39.1+0.496/32@9.8k k4=46.9+0.496/14@11.8k
+chat32_async_eagle_k3 workload=chat drafter=eagle3 k=3 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31088 time=21.91s throughput=1418.6tok/s acceptance=0.396 acc_pos=0.62,0.37,0.20 k_steps=0,0,0,538 ragged=0.00 capped=0.00 recompiles=18
+chat32_async_eagle_cost_p16 workload=chat drafter=eagle3 k=4 async=1 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=16 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31128 time=21.74s throughput=1431.9tok/s acceptance=0.397 acc_pos=0.62,0.37,0.19,0.09 k_steps=9,9,66,403,39 ragged=0.00 capped=0.00 recompiles=23
+chat32_async_eagle_cost_p16 step_ms bucket=8 k0=22.9+0.800/3@4.2k k1=26.3+0.800/3@2.1k k2=28.8+0.800/3@4.1k k3=29.5+0.800/10@2.1k k4=31.4+0.800/4@2.1k
+chat32_async_eagle_cost_p16 step_ms bucket=16 k0=21.5+1.001/3@6.1k k1=24.9+1.001/3@6.0k k2=28.3+1.001/7@6.2k k3=29.9+1.001/22@6.1k k4=33.5+1.001/5@6.1k
+chat32_async_eagle_cost_p16 step_ms bucket=32 k0=26.4+0.445/3@1.7k k1=32.1+0.445/3@1.5k k2=35.9+0.445/32@5.6k k3=37.8+0.445/32@10.2k k4=46.0+0.445/29@9.8k
+chat32_async_eagle_cost workload=chat drafter=eagle3 k=4 async=1 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=30812 time=21.80s throughput=1413.2tok/s acceptance=0.394 acc_pos=0.60,0.37,0.19,0.10 k_steps=9,9,84,406,27 ragged=0.00 capped=0.00 recompiles=23
+chat32_async_eagle_cost step_ms bucket=8 k0=21.4+1.168/3@4.2k k1=24.9+1.168/3@4.2k k2=27.3+1.168/17@2.1k k3=28.2+1.168/11@4.1k k4=31.0+1.168/9@2.1k
+chat32_async_eagle_cost step_ms bucket=16 k0=22.3+0.868/3@6.1k k1=25.9+0.868/3@6.0k k2=29.0+0.868/3@5.9k k3=30.5+0.868/21@6.0k k4=34.6+0.868/4@6.2k
+chat32_async_eagle_cost step_ms bucket=32 k0=26.3+0.467/3@1.7k k1=32.1+0.467/3@1.5k k2=36.0+0.467/32@9.6k k3=37.7+0.467/32@9.9k k4=45.8+0.467/13@11.4k
+mixed32_eagle_k3 workload=mixed drafter=eagle3 k=3 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=28426 time=27.87s throughput=1020.0tok/s acceptance=0.505 acc_pos=0.69,0.49,0.33 k_steps=0,0,0,520 ragged=0.00 capped=0.00 recompiles=18
+mixed32_eagle_cost_p16 workload=mixed drafter=eagle3 k=4 async=0 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=16 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=28526 time=28.23s throughput=1010.4tok/s acceptance=0.499 acc_pos=0.70,0.49,0.33,0.20 k_steps=6,6,6,466,40 ragged=0.00 capped=0.00 recompiles=23
+mixed32_eagle_cost_p16 step_ms bucket=8 k0=23.1+1.233/2@4.0k k1=26.4+1.233/2@3.9k k2=29.0+1.233/2@3.9k k3=30.4+1.233/32@1.1k k4=32.6+1.233/9@2.0k
+mixed32_eagle_cost_p16 step_ms bucket=16 k0=21.1+0.974/2@8.5k k1=26.7+0.974/2@8.5k k2=29.9+0.974/2@8.4k k3=32.4+0.974/32@4.9k k4=36.0+0.974/8@5.6k
+mixed32_eagle_cost_p16 step_ms bucket=32 k0=18.9+0.811/2@16.8k k1=33.0+0.811/2@16.9k k2=36.7+0.811/2@16.7k k3=35.8+0.811/32@11.9k k4=43.8+0.811/22@14.5k
+mixed32_eagle_cost workload=mixed drafter=eagle3 k=4 async=0 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=28512 time=27.81s throughput=1025.4tok/s acceptance=0.502 acc_pos=0.70,0.49,0.32,0.22 k_steps=6,6,6,463,35 ragged=0.00 capped=0.00 recompiles=23
+mixed32_eagle_cost step_ms bucket=8 k0=22.0+1.340/2@4.0k k1=25.7+1.340/2@4.0k k2=28.4+1.340/2@4.0k k3=30.1+1.340/32@1.1k k4=32.3+1.340/16@1.1k
+mixed32_eagle_cost step_ms bucket=16 k0=19.9+1.113/2@8.5k k1=25.3+1.113/2@8.5k k2=28.6+1.113/2@8.4k k3=31.0+1.113/32@4.9k k4=35.0+1.113/4@5.9k
+mixed32_eagle_cost step_ms bucket=32 k0=18.2+0.849/2@16.8k k1=32.3+0.849/2@16.9k k2=36.1+0.849/2@16.7k k3=34.8+0.849/32@12.0k k4=46.6+0.849/14@11.7k
+edit1_base workload=edit drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=1 T=0.0 sampled_drafts=1 tokens=3224 time=84.45s throughput=38.2tok/s acceptance=0.000 acc_pos= k_steps=3216 ragged=0.00 capped=0.00 recompiles=11
+edit1_async_base workload=edit drafter=none k=0 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=1 T=0.0 sampled_drafts=1 tokens=3224 time=82.78s throughput=38.9tok/s acceptance=0.000 acc_pos= k_steps=3218 ragged=0.00 capped=0.00 recompiles=11
+edit1_ngram_k4 workload=edit drafter=ngram k=4 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=1 T=0.0 sampled_drafts=1 tokens=3223 time=28.64s throughput=112.5tok/s acceptance=0.543 acc_pos=0.60,0.55,0.53,0.50 k_steps=0,0,0,0,1018 ragged=0.00 capped=0.00 recompiles=7
+edit1_async_ngram_k4 workload=edit drafter=ngram k=4 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=1 T=0.0 sampled_drafts=1 tokens=3223 time=28.09s throughput=114.7tok/s acceptance=0.543 acc_pos=0.60,0.55,0.53,0.50 k_steps=0,0,0,0,1020 ragged=0.00 capped=0.00 recompiles=7
+edit32_base workload=edit drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=24831 time=37.49s throughput=662.3tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+edit32_ngram_k4 workload=edit drafter=ngram k=4 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=24820 time=24.74s throughput=1003.1tok/s acceptance=0.523 acc_pos=0.58,0.53,0.50,0.48 k_steps=0,0,0,0,406 ragged=0.00 capped=0.00 recompiles=7
+edit32_async_ngram_k4 workload=edit drafter=ngram k=4 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=24822 time=26.27s throughput=945.0tok/s acceptance=0.523 acc_pos=0.58,0.53,0.50,0.48 k_steps=0,0,0,0,406 ragged=0.00 capped=0.00 recompiles=7
+chat32_ngram_thr workload=chat drafter=ngram k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31212 time=30.72s throughput=1016.0tok/s acceptance=0.098 acc_pos=0.18,0.10,0.06,0.03 k_steps=928,23,0,0,60 ragged=0.00 capped=0.00 recompiles=14
+chat32_async_ngram_thr workload=chat drafter=ngram k=4 async=1 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31040 time=29.97s throughput=1035.7tok/s acceptance=0.093 acc_pos=0.17,0.09,0.05,0.03 k_steps=933,18,2,0,60 ragged=0.00 capped=0.00 recompiles=14
+chat32_base_again workload=chat drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31064 time=29.88s throughput=1039.6tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11

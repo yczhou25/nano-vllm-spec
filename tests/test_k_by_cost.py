@@ -340,6 +340,47 @@ def test_probes_back_off_while_the_choice_stays_and_start_over_when_it_moves():
     assert ks == [3, 3, K] * 3
 
 
+def test_no_backing_off_while_no_draft_is_chosen():
+    # k = 0 measures no position between two probes: they keep coming every PROBE_INTERVAL steps.
+    scheduler = make_scheduler(1, probe=2)
+    scheduler.PROBE_INTERVAL_MAX = 8
+    scheduler.acceptance[1:] = [0.0] * K
+    step_ms = [10, 12, 14, 16, 18]
+    fill(scheduler, 1, step_ms)
+    ks = [decode(scheduler, 0, step_ms) for _ in range(15)]
+    assert ks == [0, 0, K] * 5
+    assert scheduler.probe_interval() == 2
+    # The rates come back: k = 2 is chosen, and its probes back off again (2, 4, 8 steps apart).
+    scheduler.acceptance[1:3] = [1.0, 1.0]
+    ks = [decode(scheduler, 2, step_ms) for _ in range(20)]
+    assert [i for i, k in enumerate(ks) if k == K] == [2, 7, 16]
+
+
+def test_the_trace_logs_every_choice_with_its_rates_and_every_time():
+    scheduler = make_scheduler(2, probe=3)
+    scheduler.acceptance[1:] = [1.0, 1.0, 0.0, 0.0]
+    step_ms = [10, 12, 14, 16, 18]
+    fill(scheduler, 2, step_ms)
+    assert scheduler.k_trace is None    # off unless asked for
+    assert [decode(scheduler, 2, step_ms) for _ in range(3)] == [2, 2, 2]    # untraced, like bench_spec's warm-up
+    scheduler.reset_stats()    # as bench_spec does before the timed run: the trace keeps the scheduler's own step index
+    scheduler.k_trace = {"steps": [], "times": []}
+    ks = [decode(scheduler, 2, step_ms) for _ in range(5)]
+    assert ks == [K, 2, 2, 2, 2]    # the probe kept k = 2: the next one is 6 steps on
+    scheduler.k_by_cost, scheduler.speculative_min_acceptance = False, 0.5    # then a step by threshold: not chosen by cost
+    ks.append(decode(scheduler, 2, step_ms))
+    steps, times = scheduler.k_trace["steps"], scheduler.k_trace["times"]
+    # One row per decode step: its index, batch size, k, probe, chosen by cost, then the rates it
+    # was chosen on (the probes measured positions 3 and 4: rejected, so 0 again).
+    first = scheduler.decode_step_index - 5
+    assert [row[:5] for row in steps] == [[first + i, 2, k, int(k == K), int(k != K and i < 5)] for i, k in enumerate(ks)]
+    assert all(row[5:] == [1.0, 1.0, 0.0, 0.0] for row in steps)
+    # One row per recorded time, at the step it closes: index, batch size, k, KV tokens, ms.
+    assert [row[0] for row in times] == [row[0] for row in steps]
+    assert [row[1:3] + row[4:] for row in times] == [[2, k, step_ms[k]] for k in ks]
+    assert [row[3] for row in times] == sorted(row[3] for row in times) and times[0][3] > 0
+
+
 def test_batch_size_rule_still_applies():
     scheduler = make_scheduler(2, disable_by=1)
     assert [decode(scheduler, 4, [10, 11, 12, 13, 14]) for _ in range(4)] == [0] * 4    # nothing timed, but the batch is too large

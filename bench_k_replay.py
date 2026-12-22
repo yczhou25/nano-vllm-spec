@@ -37,6 +37,17 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
 
+def untimed_line(timed: dict[int, tuple[float, float]], k: int) -> tuple[float, float]:
+    """A k with no time left in the row (k<n>=-: its times aged out): in between the nearest timed
+    k on either side, or the nearest one if it has only one."""
+    below = max((j for j in timed if j < k), default=None)
+    above = min((j for j in timed if j > k), default=None)
+    if below is None or above is None:
+        return timed[above if below is None else below]
+    share = (k - below) / (above - below)
+    return tuple(a + share * (b - a) for a, b in zip(timed[below], timed[above]))
+
+
 def read_row(path: str, name: str):
     """The per-position acceptance rates and the step-time lines {bucket: [(c_k s, s_k s/token)]} of a row."""
     acceptance, lines = None, {}
@@ -45,8 +56,9 @@ def read_row(path: str, name: str):
     for line in rows:
         if " step_ms " in line:
             bucket = int(re.search(r"bucket=(\d+)", line).group(1))
-            cells = re.findall(r"k(\d+)=([\d.]+)\+([\d.]+)/", line)
-            lines[bucket] = [(float(c) / 1e3, float(s) / 1e6) for _, c, s in sorted(cells, key=lambda cell: int(cell[0]))]
+            timed = {int(k): (float(c) / 1e3, float(s) / 1e6) for k, c, s in re.findall(r"k(\d+)=([\d.]+)\+([\d.]+)/", line)}
+            num_ks = len(re.findall(r" k\d+=", line))
+            lines[bucket] = [timed[k] if k in timed else untimed_line(timed, k) for k in range(num_ks)]
         else:
             acceptance = [float(a) for a in re.search(r"acc_pos=([\d.,]+)", line).group(1).split(",")]
     assert acceptance and lines, f"no row {name} with step_ms lines in {path}"

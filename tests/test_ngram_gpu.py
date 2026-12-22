@@ -140,10 +140,13 @@ def test_a_decode_step_scores_the_drafts_looked_up_on_the_device():
     K = 3
     runner = make_runner(block_size=4, num_speculative_tokens=K)
     runner.ngram_on_device = True
-    runner.ngram_history = NgramHistory(num_rows=2, width=32, device="cpu")
+    # On a GPU the runner's inputs go to it (A40 job 1772843: the output of the step in flight was
+    # left on the CPU, and indexing it with the rows on the GPU failed).
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    runner.ngram_history = NgramHistory(num_rows=2, width=32, device=device)
     known = [[1, 2, 3, 1, 2], [5, 6, 5, 6]]
     inflight = [[3], [5, 6]]    # the in-flight step's accepted tokens, at rows 1 and 0 of its output
-    runner.last_token_ids = torch.tensor([[5, 6, -1, -1], [3, -1, -1, -1]])
+    runner.last_token_ids = torch.tensor([[5, 6, -1, -1], [3, -1, -1, -1]], device=device)
     seqs = []
     for i, tokens in enumerate(known):
         seq = seq_with(tokens, num_inflight=1 + K)    # the most the in-flight step may add

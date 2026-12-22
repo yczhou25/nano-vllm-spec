@@ -745,7 +745,8 @@ class FakeModel:
             # with the most expected tokens per time unit, computed here from the scheduler's tables
             # (as they were when it scheduled this step, the stale times already dropped). The
             # interval between probes (counted here independently) doubles with each probe, up to
-            # PROBE_INTERVAL_MAX, and starts over whenever a step is scheduled with a new choice.
+            # PROBE_INTERVAL_MAX, except while the choice is k = 0, and starts over whenever a step
+            # is scheduled with a new choice.
             base = scheduler.PROBE_INTERVAL
             if self.cost_probe_interval is None:
                 self.cost_probe_interval = base
@@ -753,7 +754,8 @@ class FakeModel:
                 expected = 0
             elif self.steps_without_probe >= self.cost_probe_interval:
                 expected = K
-                self.cost_probe_interval = min(2 * self.cost_probe_interval, max(base, scheduler.PROBE_INTERVAL_MAX))
+                if self.last_cost_choice:
+                    self.cost_probe_interval = min(2 * self.cost_probe_interval, max(base, scheduler.PROBE_INTERVAL_MAX))
             elif self.k_by_cost_choice is None or self.k_by_cost_choice[0] != scheduler.decode_step_index - 1:
                 raise Violation(f"decode step {scheduler.decode_step_index - 1} scheduled without a choice by cost (last {self.k_by_cost_choice})")
             else:

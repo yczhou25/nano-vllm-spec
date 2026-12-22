@@ -67,7 +67,7 @@ def main():
     parser.add_argument("--speculative-k-by-cost", action="store_true", help="instead of --speculative-min-acceptance: each step proposes the number of drafts with the most expected tokens per second (measured acceptance rates over measured step times)")
     parser.add_argument("--speculative-ragged", choices=["varlen", "pad", "graph"], default="pad", help="how a batch with different numbers of drafts runs: varlen attention without CUDA graphs, padded to the most drafts with the fixed-width kernel and the graphs, or a row per token through paged_attention and graphs by rows per sequence rounded up")
     parser.add_argument("--profile", type=int, default=0, metavar="ROWS", help="after the warmup, run one batch under torch.profiler and print its top ROWS ops by CUDA time and by CPU time")
-    parser.add_argument("--save-outputs", default=None, metavar="FILE", help="write every request's token ids to FILE (JSON), to compare runs at T=0")
+    parser.add_argument("--save-outputs", default=None, metavar="FILE", help="write every request's token ids to FILE (JSON), to compare runs at T=0; with drafts batch-wide, also every decode step's choice of k and every step time, as FILE without .json + .k_trace.json (Scheduler.k_trace)")
     args = parser.parse_args()
 
     llm = LLM(args.model, enforce_eager=args.enforce_eager, max_model_len=4096, async_scheduling=args.async_scheduling, speculative_disable_by_batch_size=args.speculative_disable_by_batch_size, num_speculative_tokens=args.num_speculative_tokens,
@@ -96,6 +96,8 @@ def main():
         print(averages.table(sort_by="cuda_time_total", row_limit=args.profile))
         print(averages.table(sort_by="self_cpu_time_total", row_limit=args.profile))
     scheduler.reset_stats()
+    if args.save_outputs and args.num_speculative_tokens and not args.speculative_per_sequence:
+        scheduler.k_trace = {"steps": [], "times": []}    # the timed run's choices, saved next to the outputs
     num_tokens = 0
     token_ids = []
     t = time.perf_counter()
@@ -107,6 +109,9 @@ def main():
     if args.save_outputs:
         with open(args.save_outputs, "w") as f:
             json.dump(token_ids, f)
+        if scheduler.k_trace is not None:
+            with open(os.path.splitext(args.save_outputs)[0] + ".k_trace.json", "w") as f:
+                json.dump(scheduler.k_trace, f)
     acceptance = scheduler.num_accepted_tokens / scheduler.num_draft_tokens if scheduler.num_draft_tokens else 0.0
     drafter = "none" if not args.num_speculative_tokens else "eagle3" if scheduler.has_eagle_head else "model" if args.speculative_model else "ngram"
     # Per draft position: accepted / proposed (position j is only accepted when the j-1 before it were).

@@ -50,6 +50,12 @@ class Scheduler:
     # and once the choice has settled most probes change nothing. Any new choice (another bucket,
     # the contexts grown past a crossing, a probe that moved the rates, the times taken again)
     # brings the interval back to PROBE_INTERVAL.
+    # Not while the choice is k = 0: then no position is measured between two probes, so a rate that
+    # dipped (a run of rejections, a few sequences left at the end of a batch) is lifted only by the
+    # probes, a few samples at a time, and k = 0 gives up the whole gain while it is wrong. In A40
+    # job 1772843 (chat batch 32, the head, sync) the backoff ran 49 more k = 0 steps than probing
+    # every 16, at least 30 of them in the bucket of batches up to 8, and lost 5.3% (those steps
+    # account for about half); the CPU replay, whose rates never dip, ran none.
     # The positions above the choice are measured by the probes only, one sample per sequence per
     # probe, while the chosen ones get one every step. At batch 1 a position whose rate dipped just
     # below where it pays (a run of rejections) is dropped and then waits for an accepted probe draft
@@ -105,6 +111,11 @@ class Scheduler:
         self.step_times: dict[int, list[deque[tuple[int, int, float]]]] = {}    # bucket -> per k: (decode step index, KV tokens, seconds), the last STEP_TIME_WINDOW
         self.stale_step_times: dict[int, list[deque[tuple[int, int, float]]]] = {}    # bucket -> per k: the last STEP_TIME_WINDOW times that aged out
         self.decode_step_index = 0    # decode steps scheduled so far (unlike num_decode_steps, never reset): the clock samples age by
+        # Set to {"steps": [], "times": []} (bench_spec --save-outputs) to log the batch-wide choice of
+        # every decode step, [decode_step_index, batch size, k, probe, chosen by cost, rates 1..K]
+        # (the acceptance rates it was chosen on), and every step time as it is recorded,
+        # [decode_step_index then, batch size, k, KV tokens, ms]: a run's choices can be read back.
+        self.k_trace: dict[str, list[list]] | None = None
         # n-gram drafts are looked up on the CPU here, or with async scheduling, where the in-flight
         # step's tokens are only on the GPU, by the model runner there (ModelRunner.propose_ngram).
         ngram = config.num_speculative_tokens and not self.has_draft_model
@@ -210,10 +221,13 @@ class Scheduler:
                     if k != self.last_cost_choice:
                         self.num_probe_doublings = 0    # a new choice: probe at the base interval until it settles
                     self.last_cost_choice = k
-                elif probe and k and self.k_by_cost and self.probe_interval() < self.PROBE_INTERVAL_MAX:
+                elif probe and k and self.k_by_cost and self.last_cost_choice and self.probe_interval() < self.PROBE_INTERVAL_MAX:
                     self.num_probe_doublings += 1    # undone by the next choice if this probe moved it
                 self.num_steps_without_probe = 0 if k == self.num_speculative_tokens else self.num_steps_without_probe + 1
                 self.num_steps_by_k[k] += 1
+                if self.k_trace is not None:
+                    rates = [round(rate, 3) for rate in self.acceptance[1:]]
+                    self.k_trace["steps"].append([self.decode_step_index, len(scheduled_seqs), k, int(probe), int(chosen), *rates])
         return scheduled_seqs, False
 
     def reset_stats(self):
@@ -229,7 +243,7 @@ class Scheduler:
 
     def probe_interval(self) -> int:
         """Decode steps without a probe after which the next step probes: PROBE_INTERVAL, doubled by
-        cost after each probe that left the choice as it was, up to PROBE_INTERVAL_MAX."""
+        cost after each probe that left a choice of k >= 1 as it was, up to PROBE_INTERVAL_MAX."""
         return min(self.PROBE_INTERVAL << self.num_probe_doublings, max(self.PROBE_INTERVAL, self.PROBE_INTERVAL_MAX))
 
     def num_acceptable_drafts(self, seq: Sequence | None = None) -> int:
@@ -256,6 +270,8 @@ class Scheduler:
         """A decode step of batch_size sequences with num_drafts drafts each, attending to kv_tokens
         cached tokens in all, took this long (see LLMEngine.time_decode_step)."""
         self.step_time_table(batch_size)[num_drafts].append((self.decode_step_index, kv_tokens, seconds))
+        if self.k_trace is not None:
+            self.k_trace["times"].append([self.decode_step_index, batch_size, num_drafts, kv_tokens, round(seconds * 1e3, 3)])
 
     def step_time_lines(self, times: list[deque[tuple[int, int, float]] | list[tuple[int, int, float]]]) -> list[tuple[float, float]]:
         """Per k: (c_k, s_k), the step time of k drafts at x KV tokens being c_k + s_k * x seconds.
