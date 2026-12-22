@@ -104,7 +104,8 @@ def make_runner(block_size, world_size=1, rank=0, num_speculative_tokens=0):
     runner.sampled_drafts = True    # a draft model samples its drafts and keeps their logits (see propose)
     runner.draft_logits = runner.draft_log_norms = None
     runner.draft_sampler = DraftSampler()
-    runner.graphs = runner.draft_graphs = runner.graph_pool = None    # no CUDA graphs: forward runs eagerly
+    runner.graphs = runner.ragged_graphs = runner.draft_graphs = runner.graph_pool = None    # no CUDA graphs: forward runs eagerly
+    runner.num_kv_heads = 2    # paged_attention's splits in the "graph" ragged mode
     runner.ngram_on_device = False    # n-gram drafts with async scheduling (see make_engine)
     runner.ngram_history = runner.ngram_inflight = None
     return runner
@@ -221,6 +222,8 @@ def prepare(runner, seqs, is_prefill):
         cu_seqlens_k=c.cu_seqlens_k.tolist() if c.cu_seqlens_k is not None else None,
         max_seqlen_q=c.max_seqlen_q,
         max_seqlen_k=c.max_seqlen_k,
+        max_query_rows=c.max_query_rows,
+        num_splits=c.num_splits,
         context_lens=c.context_lens.tolist() if c.context_lens is not None else None,
         block_tables=c.block_tables.tolist() if c.block_tables is not None else None,
         draft_inputs=[t.tolist() for t in runner.draft_inputs] if not is_prefill and runner.draft_inputs is not None else None,
@@ -784,8 +787,13 @@ class FakeModel:
         # A ragged batch in the varlen mode runs the varlen attention: it carries the query and key
         # offsets, and the rejection sampler's layout; a uniform or padded one must not, so that it
         # takes the CUDA graphs (a padded one carries the sampler's layout only).
-        if (not ragged or pad) and meta["cu_seqlens_q"] is not None or not ragged and meta["sampler_layout"] is not None:
+        if (not ragged or pad) and (meta["cu_seqlens_q"] is not None or meta["max_query_rows"]) or not ragged and meta["sampler_layout"] is not None:
             raise Violation("a uniform or padded decode batch carries varlen or ragged sampler inputs")
+        # In the "graph" mode a ragged batch runs paged_attention: up to K + 1 rows per sequence
+        # (the kernel's constant, the same in every step and graph), its keys in a few splits.
+        paged = ragged and self.runner.ragged_mode == "graph"
+        if ragged and not pad and (meta["max_query_rows"] != (1 + K if paged else 0) or not 1 <= meta["num_splits"] <= (16 if paged else 1)):
+            raise Violation(f"ragged batch in the {self.runner.ragged_mode} mode with max_query_rows={meta['max_query_rows']} num_splits={meta['num_splits']}")
         if ragged:
             layout = ModelRunner.ragged_layout([seq_q - 1 for seq_q in qs], pad)
             if not pad:
@@ -1130,7 +1138,7 @@ def run_random_case(seed, async_scheduling=False, num_speculative_tokens=0, draf
     engine = make_engine(num_blocks, bs, max_num_seqs, max_num_batched_tokens, async_scheduling, num_speculative_tokens, draft_model,
                          speculative_disable_by_batch_size=rng.randint(1, 3) if adaptive else None,
                          speculative_min_acceptance=rng.choice([0.2, 0.5, 0.8]) if acceptance else None, speculative_per_sequence=per_sequence,
-                         speculative_ragged=rng.choice(["varlen", "pad"]) if per_sequence else "varlen",
+                         speculative_ragged=rng.choice(["varlen", "pad", "graph"]) if per_sequence else "varlen",
                          speculative_sampled_drafts=rng.random() < 0.7, eagle=eagle, speculative_k_by_cost=k_by_cost)
     if acceptance or k_by_cost:
         set_acceptance_switch(engine, rng)
@@ -1156,7 +1164,7 @@ def run_random_case_block_256(seed, async_scheduling=False, num_speculative_toke
     engine = make_engine(num_blocks, bs, rng.randint(1, 6), max_num_batched_tokens, async_scheduling, num_speculative_tokens, draft_model,
                          speculative_disable_by_batch_size=rng.randint(1, 3) if adaptive else None,
                          speculative_min_acceptance=rng.choice([0.2, 0.5, 0.8]) if acceptance else None, speculative_per_sequence=per_sequence,
-                         speculative_ragged=rng.choice(["varlen", "pad"]) if per_sequence else "varlen",
+                         speculative_ragged=rng.choice(["varlen", "pad", "graph"]) if per_sequence else "varlen",
                          speculative_sampled_drafts=rng.random() < 0.7, eagle=eagle, speculative_k_by_cost=k_by_cost)
     if acceptance or k_by_cost:
         set_acceptance_switch(engine, rng)

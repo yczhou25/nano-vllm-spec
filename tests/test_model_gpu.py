@@ -61,9 +61,12 @@ ENGINE_OPTIONS = {
     "spec_per_sequence": {"num_speculative_tokens": 4, "speculative_min_acceptance": 0.5, "speculative_per_sequence": True},
     "draft_per_sequence": {"num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL, "speculative_min_acceptance": 0.9, "speculative_per_sequence": True},
     "async_draft_per_sequence": {"async_scheduling": True, "num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL, "speculative_min_acceptance": 0.9, "speculative_per_sequence": True},
-    # The same with ragged batches padded to the fixed width (dummy rows, CUDA graphs) instead of varlen attention.
+    # The same with ragged batches as one row per token through the varlen attention (no CUDA graph) instead of padded to the fixed width.
     "spec_per_sequence_varlen": {"num_speculative_tokens": 4, "speculative_min_acceptance": 0.5, "speculative_per_sequence": True, "speculative_ragged": "varlen"},
     "async_draft_per_sequence_varlen": {"async_scheduling": True, "num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL, "speculative_min_acceptance": 0.9, "speculative_per_sequence": True, "speculative_ragged": "varlen"},
+    # And a row per token through paged_attention, run from CUDA graphs by batch size and rows per sequence.
+    "spec_per_sequence_graph": {"num_speculative_tokens": 4, "speculative_min_acceptance": 0.5, "speculative_per_sequence": True, "speculative_ragged": "graph"},
+    "async_draft_per_sequence_graph": {"async_scheduling": True, "num_speculative_tokens": 4, "speculative_model": DRAFT_MODEL, "speculative_min_acceptance": 0.9, "speculative_per_sequence": True, "speculative_ragged": "graph"},
     # An EAGLE-3 head drafting for the target (NANOVLLM_TEST_EAGLE_MODEL), with and without async scheduling and adaptive k.
     "eagle": {"num_speculative_tokens": 4, "speculative_model": EAGLE_MODEL},
     "async_eagle": {"async_scheduling": True, "num_speculative_tokens": 4, "speculative_model": EAGLE_MODEL},

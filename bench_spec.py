@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--no-stale-times", action="store_true", help="with --speculative-k-by-cost: every k whose step times aged out is timed again, instead of only those its old line puts near the best")
     parser.add_argument("--speculative-per-sequence", action="store_true", help="with --speculative-min-acceptance: a number of drafts per sequence, from its own acceptance rates")
     parser.add_argument("--speculative-k-by-cost", action="store_true", help="instead of --speculative-min-acceptance: each step proposes the number of drafts with the most expected tokens per second (measured acceptance rates over measured step times)")
-    parser.add_argument("--speculative-ragged", choices=["varlen", "pad"], default="pad", help="how a batch with different numbers of drafts runs: varlen attention without CUDA graphs, or padded to the most drafts with the fixed-width kernel and the graphs")
+    parser.add_argument("--speculative-ragged", choices=["varlen", "pad", "graph"], default="pad", help="how a batch with different numbers of drafts runs: varlen attention without CUDA graphs, padded to the most drafts with the fixed-width kernel and the graphs, or a row per token through paged_attention and graphs by rows per sequence rounded up")
     parser.add_argument("--profile", type=int, default=0, metavar="ROWS", help="after the warmup, run one batch under torch.profiler and print its top ROWS ops by CUDA time and by CPU time")
     parser.add_argument("--save-outputs", default=None, metavar="FILE", help="write every request's token ids to FILE (JSON), to compare runs at T=0")
     args = parser.parse_args()

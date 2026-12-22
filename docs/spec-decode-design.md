@@ -506,6 +506,24 @@ A40 上要看的（`bench_attention.py`，已加进待交的 kcost4 作业：GPU
 
 下一步：`Attention.forward` 在 ragged 步改走它，`ModelRunner` 按总行数分桶抓 graph（`cu_seqlens_q` 和布局张量放进固定缓冲区，采样器的 `token_index` 已经是张量），然后才是草稿模型只给要提草稿的序列跑。
 
+### 第二步：接进引擎，ragged 步按行数分桶抓 CUDA graph（2026-12-22）
+
+`LLM(..., speculative_per_sequence=True, speculative_ragged="graph")`，第三种 ragged 模式，默认还是 `"pad"`（A40 上量过再说）。
+
+- **输入布局和 varlen 一样**：一个 token 一行，`cu_seqlens_q` 标出每条序列的行，草稿模型那条路末尾的 scratch 行照旧不进 target。区别只在 context 多两个字段：`max_query_rows = K + 1`（核的常数，每一步、每张图都一样，所以只编一个变体）和 `num_splits`。`Attention.forward` 看到 `max_query_rows` 就走 `paged_attention`，否则照旧（varlen 或定宽）。
+- **抓图**：除了统一形状的那套图（按每序列 q 行、按 batch 桶），再抓一套 ragged 图：batch 桶 bs'（`graph_bs` 里 2 以上的，ragged 至少两条序列）× 每序列行数 r = 1..K+1，图的输入是 bs'·r 行，`cu_seqlens_q` 是一个新的固定缓冲区。一个 bs 条序列、n 行的 ragged 步用 bs' = `graph_batch_size(bs)`、r = ⌈n / bs'⌉ 的图（`ragged_graph_rows`）：混合 batch 32（16 条 k=4、16 条 k=0）是 96 行，正好进 (32, 3)，pad 要算 160 行。切分数按 bs' 和 `max_model_len` 定（抓图时上下文未知）；eager 时按真实的 bs 和上下文上界。
+- **补位**：图里多出来的序列 `context_lens = 0`、`cu_seqlens_q` 填成 n（没有行），多出来的行 slot 为 -1（不写 KV），核对它们什么都不读不写；`forward` 在回放前填这些，和统一形状的图同一段代码。草稿模型的提案步、追赶步本来就是统一形状，走原来的草稿图，不受影响。
+- 代价：图的数量多了 (K+1) × (batch 桶数 − 1)，抓图时间和显存池相应变大；只在 `speculative_per_sequence` 且模式是 `"graph"` 时才抓。
+
+测试（CPU）：
+
+- 模拟器的三种按序列模式随机选 `varlen` / `pad` / `graph`；ragged 步在 `graph` 模式下必须带 `max_query_rows = K + 1` 和 1–16 段切分，`varlen` 模式下必须没有，统一形状和补空行的步两者都不能有。
+- `tests/test_ragged_graph.py`（9 个）：没有 GPU 时，CUDA graph 换成一个替身，记下"抓图"那一刻的模型调用（连同抓图时的 context 和缓冲区视图），回放时在同样的 context 下再调一遍；模型是一层真的 `Attention`（Triton 核在解释器里跑）加 embedding 表。于是验证的是 `ModelRunner` 自己的抓图和回放代码：随机的 ragged batch 连跑三步，从图里出来的每一行和 eager 一致、KV cache 写入一致；回放的正是 (bs', ⌈n/bs'⌉) 那张图；图里多出来的序列没有行也没有上下文，多出来的行没有 slot。另外：抓图时的 context 指向图的缓冲区、`max_query_rows`/切分数对；`ragged_graph_rows` 对 bs 2–20、所有可能的 n 都是能装下的最小值；注意力层按 context 选核，`num_splits` 传到核里。
+- 变异 13 个全部抓到：eager 的 context 不设 `max_query_rows` 或设成 K、varlen 模式也走分页核、`cu_seqlens_q` 补位填 0 或不刷新、`context_lens` 不清零、行数向下取整或按真实 bs 算、抓图时设成 K 或按统一形状抓、注意力层不看 `max_query_rows` 或不传切分数、ragged 步不走图。其中三个（补位填 0、不清零、不传切分数）结果不变，只多读 key 或换了舍入，是加了"补位的序列没有上下文"和"切分数传到核"这两条断言才抓到的。
+- GPU 测试加 `spec_per_sequence_graph`、`async_draft_per_sequence_graph` 两种模式（混合 batch 用例必须出现 ragged 步、输出逐 token 对参考），已经在待跑的 A40 作业 1809659 里。
+
+下一步是 A40 上量：混合 batch 8 / 32 上 `graph` 对 `pad` 对 `varlen`，同一场的 batch 级开关做对照；然后才是草稿模型只给要提草稿的序列跑。
+
 ## 温度采样下的无损投机解码：草稿按分布采样（2026-11-03 加）
 
 `LLM(..., speculative_model=..., speculative_sampled_drafts=True)`（有草稿模型时默认开；`False` 回到 argmax 草稿）。之前草稿模型的提案一直是 argmax，q 是 one-hot，拒绝采样按 `p(d)` 接受、被拒后从"p 去掉 d"里重采——这在贪心下是精确的，温度采样下也精确（one-hot 是 `min(1, p/q)` 的特例，见面试一节），但接受率只有 `p(argmax)`，也就是 target 对自己最可能的 token 的信心，温度一高就掉。标准做法（Leviathan 等 2023）是草稿从草稿模型自己的分布 q 里采样，验证按 `min(1, p/q)` 接受，被拒的那一位从残差 `norm(max(0, p - q))` 里重采；输出分布严格等于 target 自己采样的分布，接受率是 `Σ min(p, q)`，q 越像 p 越高——草稿模型给自己打草稿时接近 1。
@@ -1105,7 +1123,7 @@ A40 一次作业一个多小时，排队和 ssh 还常常不通，探索和探�
 
 - GPU 上 Qwen3-8B 的吞吐对比：已做（见上）。原文：注意力的 `(B, k+1)` 形状、CUDA graph、编译后的拒绝采样器都只能在 GPU 上验证。A40 作业脚本 `cluster/nanovllm-a40.sbatch` 会跑 GPU 测试（贪心结果和 transformers 对比，同步、异步、投机三种模式），以及吞吐对比：随机 prompt（ngram 基本猜不中，看最坏情况）、代码修改任务（让模型给源文件加 docstring 后原样输出）和开放问答，batch 1/8/32，k=0/2/4。草稿模型的 GPU 测试（0.6B 给自己打草稿，接受率应接近 1）在 `tests/test_model_gpu.py` 的 `draft` 模式里。
 - ngram 版和异步调度合并：要把 ngram 查找搬到 GPU 上（vLLM 的做法是 CPU 上查、但等上一步落地，等于放弃了异步）。草稿模型版已经合并（见上）。第一步（GPU 上的查找和每条序列的 token 历史，2026-12-03）和第二步（接进引擎，2026-12-05）已做（见上），A40 上还没量。
-- k 自适应：按 batch 大小关草稿已做并复测（batch 32 关草稿时 edit ×0.98、chat ×1.00）；按每个草稿位的接受率调 k 已做并同场复测（草稿模型上 edit batch 1 ×3.2、chat batch 32 ×1.19，固定 k=4 只有 ×1.04；n-gram 在 chat batch 32 上从 ×0.74 回到 ×0.99，差距查清是三条 `torch.compile` 守卫，见上）。每条序列一个 k（混合负载需要）已做并在 A40 上量完（见上）：机制对、接受率涨，但哪一格都没赢过 batch 级开关——varlen 丢 CUDA graph，pad 算的行和草稿步数与 batch 用 k_max 一样多，而混合负载里"白算"的位置在读权重为主的 decode 下本来只值两个点；要赢得把 ragged 注意力放进 CUDA graph（按总行数分桶）并让草稿模型只给需要的序列跑需要的步数，还没做；第一步，能进 graph 的分页注意力核本身，2026-12-21 已做（CPU 上验证、编到 sm_86，A40 上还没量，还没接进引擎）。还没做的还有把 batch 大小的阈值按 target 何时算力受限来定（这台 A40 上 8B + 0.6B 用 8 太低），让 K 本身跟着负载走，以及按行数在 varlen 和 pad 之间自动选。
+- k 自适应：按 batch 大小关草稿已做并复测（batch 32 关草稿时 edit ×0.98、chat ×1.00）；按每个草稿位的接受率调 k 已做并同场复测（草稿模型上 edit batch 1 ×3.2、chat batch 32 ×1.19，固定 k=4 只有 ×1.04；n-gram 在 chat batch 32 上从 ×0.74 回到 ×0.99，差距查清是三条 `torch.compile` 守卫，见上）。每条序列一个 k（混合负载需要）已做并在 A40 上量完（见上）：机制对、接受率涨，但哪一格都没赢过 batch 级开关——varlen 丢 CUDA graph，pad 算的行和草稿步数与 batch 用 k_max 一样多，而混合负载里"白算"的位置在读权重为主的 decode 下本来只值两个点；要赢得把 ragged 注意力放进 CUDA graph（按总行数分桶）并让草稿模型只给需要的序列跑需要的步数，还没做；第一步，能进 graph 的分页注意力核本身，2026-12-21 已做；第二步，接进引擎（`speculative_ragged="graph"`，按 batch 桶和每序列行数抓图），2026-12-22 已做；都只在 CPU 上验证过，A40 上还没量。还没做的还有把 batch 大小的阈值按 target 何时算力受限来定（这台 A40 上 8B + 0.6B 用 8 太低），让 K 本身跟着负载走，以及按行数在 varlen 和 pad 之间自动选。
 - 从草稿模型的分布采样草稿（而不是 argmax），按 `min(1, p/q)` 接受：已做并在 A40 上量完（见上）：chat 接受率 0.39 → 0.42，吞吐 batch 8 +2–7%、batch 32 +4–8%，edit 不变，T=0 一个 token 都不变；每步多出的 2 ms 查到是 Inductor 不切分带 argmax 的归约，采样器先改成两级分块归约（e88f54d、62ddc96），三次 A40 作业量下来 `Sampler` 和拒绝采样器快了 15–26%，`DraftSampler` 却纹丝不动——Inductor 对 persistent / looped 的选择控制不了、噪声张量去不掉；`DraftSampler` 和 `Sampler` 在 GPU 上改成手写的 Triton 融合核（`fused_sample`，噪声寄存器内生成、logits 只读一遍），第六次 A40 作业（996212）量到两个采样器的 GPU 时间 207 / 167 → 64 µs、每步差距收窄到 0.6 ms；Philox 改成 `rand4x` 后 kernel 再快 25%（作业 1275031：GPU 49 µs 一次），每步差距 0.4–0.8 ms，占一步的 1%，能逐项对账；这条线到此为止（见复测 6）。
 - EAGLE-3 草稿头：已做并在 A40 上量完（见上，两次作业）。chat batch 32 ×1.36（k=3；加异步 ×1.41）、batch 8 ×1.51、batch 1 ×1.82，edit batch 32 ×1.59、batch 1 ×2.87，混合 ×1.35；chat 上赢 0.6B 草稿模型（×1.07 / ×1.72），edit 上输给它（×3.22），原因是头便宜但接受率低（自回归的隐状态逐位累积误差、32000 的草稿词表）。头和 target 共用 embedding 表的三种情况已做，A40 上量过：RedHatAI 这个头的表是 target 的 × 0.877，属于"自己有表"，没有共享，显存没省下（见上）。缩放拷贝的共享（查表后乘回 0.877）已做并在 A40 上验证（作业 1744764）：KV 块 532 → 563，接受率和吞吐不变（见上）。还可以做的：前缀缓存共享块末位那一位的头 KV。让 k 落到 3 而不是阈值开关的 2：按代价选 k 已做并在 A40 上量过（作业 1748113）：chat batch 32 落在 k=3，比阈值快 6.7%、比固定 k=3 快 1.6%，加异步 ×1.43；edit、混合负载上差最好的固定 k 1–2.6%，原因是不同时刻量的步时间在上下文变长后不可比；步时间按 KV 量拟合成直线已做（2026-11-21）并在 A40 上复测（作业 1770341）：每一格都选中最好的固定 k，剩下 1–1.6% 是探索和探测步的开销，异步时比固定 k=3 快 3.2%（见上）。选择稳定后拉长探测间隔已做（2026-12-07，A40 上还没量）。小桶借用大桶的直线已做（2026-12-11，CPU 回放里多桶的行再省 0.1–0.4 个点，A40 上还没量）。batch 1 这种只有一个桶的情况：拆账后大头是末尾几位的接受率卡在门槛以下，接近打平时多提草稿已做（2026-12-13，回放里 edit batch 1 从 −1.6% 到 −0.6%，A40 上还没量）；过期的步时间留着当估计、只重量离最好不到 2% 的 k 已做（2026-12-17，回放里 edit batch 1 到 −0.35%，长跑 −0.17%，A40 上还没量），剩下的是开头把每个 k 量一遍。
 - ngram 索引在 CPU 上：长 prompt 第一次 decode 要建索引，每个 token 4 次字典写入。

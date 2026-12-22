@@ -3,7 +3,11 @@ from torch import nn
 import triton
 import triton.language as tl
 
-from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+try:
+    from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+except ImportError:    # CPU tests: the paged_attention path runs in Triton's interpreter
+    flash_attn_varlen_func = flash_attn_with_kvcache = None
+from nanovllm.layers.paged_attention import paged_attention
 from nanovllm.utils.context import get_context
 
 
@@ -61,10 +65,16 @@ class Attention(nn.Module):
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
-        if context.is_prefill or context.cu_seqlens_q is not None:
+        if context.max_query_rows:
+            # A ragged decode batch in the "graph" mode (see ModelRunner.set_ragged_context): every
+            # size the kernel depends on is a tensor or a constant, so the step runs from a CUDA
+            # graph whose rows (and sequences) past the batch's are padding the kernel leaves alone.
+            o = paged_attention(q, k_cache, v_cache, context.block_tables, context.context_lens, context.cu_seqlens_q, self.scale,
+                                context.max_query_rows, context.num_splits)
+        elif context.is_prefill or context.cu_seqlens_q is not None:
             # Prefill, or a ragged decode batch (sequences with different numbers of drafts, see
-            # ModelRunner.prepare_decode), whose queries are read through the block tables like a
-            # prefill with a prefix cache.
+            # ModelRunner.prepare_decode) in the "varlen" mode, whose queries are read through the
+            # block tables like a prefill with a prefix cache.
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
