@@ -123,8 +123,9 @@ def test_query_and_output_are_read_and_written_through_their_strides(num_splits)
 
 
 def test_num_splits_fills_the_gpu_only_when_the_batch_does_not():
-    assert num_splits_for(1, 8, 4096) == 16      # 8 programs: as many splits as allowed
-    assert num_splits_for(4, 8, 4096) == 6       # 32 programs -> 6 splits, 192 programs
-    assert num_splits_for(32, 8, 4096) == 1      # 256 programs already
+    assert num_splits_for(1, 8, 4096) == 8       # 8 programs -> 8 splits, 64 programs
+    assert num_splits_for(4, 8, 4096) == 2       # 32 programs -> 2 splits
+    assert num_splits_for(8, 8, 4096) == 1       # 64 programs already (A40: 3 splits cost 19% more)
+    assert num_splits_for(32, 8, 4096) == 1      # 256 programs
     assert num_splits_for(1, 8, 300) == 1        # one key tile per split would cost more than it gives
     assert num_splits_for(2, 8, 1024) == 4       # capped by the context: 4 tiles per split

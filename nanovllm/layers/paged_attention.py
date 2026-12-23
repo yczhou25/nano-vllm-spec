@@ -119,9 +119,13 @@ if triton is not None:
         tl.store(out_ptr + out_offsets, out.to(out_ptr.dtype.element_ty), mask=valid[:, None])
 
 
-def num_splits_for(batch_size: int, num_kv_heads: int, max_context_len: int, block_n: int = 64, programs: int = 168) -> int:
-    """Splits of the keys that give about `programs` programs (two per SM of an A40) when the
-    batch's sequences and KV heads alone give fewer, each split at least a few key tiles long."""
+def num_splits_for(batch_size: int, num_kv_heads: int, max_context_len: int, block_n: int = 64, programs: int = 64) -> int:
+    """Splits of the keys that give about `programs` programs when the batch's sequences and KV
+    heads alone give fewer, each split at least a few key tiles long. On the A40 (job 1809659,
+    Qwen3-8B's 32/8 heads, bf16) 64 programs already read the cache at the memory's speed: 8
+    sequences of 4096 tokens took 203 us in one split (660 GB/s) and 242 us in the 3 splits that
+    a target of 168 programs gave (1024 tokens: 54 against 65-68 us); one sequence needs them
+    (4096 tokens: 164 us in one split, 47 us in 15, replayed from CUDA graphs)."""
     wanted = -(-programs // (batch_size * num_kv_heads))
     return max(1, min(wanted, max_context_len // (4 * block_n), 16))
 
