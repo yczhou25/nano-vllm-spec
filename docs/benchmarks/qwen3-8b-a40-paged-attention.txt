@@ -161,3 +161,165 @@ heads 16/8 x 128, page 256, k 4, bfloat16
   32   1024 ragged     102 flash kvcache, graph                        266.9        nan
   32   1024 ragged     102 paged_attention 1 split                     183.4   9.77e-04
   32   1024 ragged     102 paged_attention 1 split, graph              181.6        nan
+
+# Job 1810925 (2026-12-23, code 101eb30): the same at batch 1, 2, 4 and 8, Qwen3-8B's heads only, with num_splits_for's
+# target of 64 programs (101eb30): batch 1 splits 1024 tokens in 3 and 4096 in 8, batch 2 in 3 / 4, batch 4 in 2, batch 8
+# not at all.
+heads 32/8 x 128, page 256, k 4, bfloat16
+  bs    ctx layout    rows path                                      us/call  max|diff|
+   1   1024 decode       1 flash varlen (packed, eager)                 70.9   0.00e+00
+   1   1024 decode       1 flash kvcache (padded to 1 rows)             21.6   0.00e+00
+   1   1024 decode       1 flash kvcache, graph                         11.7        nan
+   1   1024 decode       1 paged_attention 1 split                      45.8   9.77e-04
+   1   1024 decode       1 paged_attention 1 split, graph               35.4        nan
+   1   1024 decode       1 paged_attention 3 splits                    142.1   9.77e-04
+   1   1024 decode       1 paged_attention 3 splits, graph              19.3        nan
+   1   1024 uniform      5 flash varlen (packed, eager)                 69.3   0.00e+00
+   1   1024 uniform      5 flash kvcache (padded to 5 rows)             27.2   9.77e-04
+   1   1024 uniform      5 flash kvcache, graph                         23.2        nan
+   1   1024 uniform      5 paged_attention 1 split                      63.9   9.77e-04
+   1   1024 uniform      5 paged_attention 1 split, graph               33.3        nan
+   1   1024 uniform      5 paged_attention 3 splits                     93.7   9.77e-04
+   1   1024 uniform      5 paged_attention 3 splits, graph              19.4        nan
+   1   1024 ragged       1 flash varlen (packed, eager)                 75.6   0.00e+00
+   1   1024 ragged       1 flash kvcache (padded to 1 rows)             28.8   0.00e+00
+   1   1024 ragged       1 flash kvcache, graph                         11.7        nan
+   1   1024 ragged       1 paged_attention 1 split                      48.5   9.77e-04
+   1   1024 ragged       1 paged_attention 1 split, graph               33.3        nan
+   1   1024 ragged       1 paged_attention 3 splits                     88.3   9.77e-04
+   1   1024 ragged       1 paged_attention 3 splits, graph              19.3        nan
+   1   4096 decode       1 flash varlen (packed, eager)                 72.1   0.00e+00
+   1   4096 decode       1 flash kvcache (padded to 1 rows)             39.2   0.00e+00
+   1   4096 decode       1 flash kvcache, graph                         38.1        nan
+   1   4096 decode       1 paged_attention 1 split                     165.2   4.88e-04
+   1   4096 decode       1 paged_attention 1 split, graph              164.0        nan
+   1   4096 decode       1 paged_attention 8 splits                    139.9   4.88e-04
+   1   4096 decode       1 paged_attention 8 splits, graph              40.5        nan
+   1   4096 uniform      5 flash varlen (packed, eager)                110.3   0.00e+00
+   1   4096 uniform      5 flash kvcache (padded to 5 rows)             62.2   4.88e-04
+   1   4096 uniform      5 flash kvcache, graph                         60.4        nan
+   1   4096 uniform      5 paged_attention 1 split                     165.7   4.88e-04
+   1   4096 uniform      5 paged_attention 1 split, graph              164.5        nan
+   1   4096 uniform      5 paged_attention 8 splits                     90.5   4.88e-04
+   1   4096 uniform      5 paged_attention 8 splits, graph              40.7        nan
+   1   4096 ragged       2 flash varlen (packed, eager)                106.8   0.00e+00
+   1   4096 ragged       2 flash kvcache (padded to 2 rows)             62.0   4.88e-04
+   1   4096 ragged       2 flash kvcache, graph                         59.7        nan
+   1   4096 ragged       2 paged_attention 1 split                     160.7   4.88e-04
+   1   4096 ragged       2 paged_attention 1 split, graph              159.1        nan
+   1   4096 ragged       2 paged_attention 8 splits                     92.0   4.88e-04
+   1   4096 ragged       2 paged_attention 8 splits, graph              39.5        nan
+   2   1024 decode       2 flash varlen (packed, eager)                100.2   0.00e+00
+   2   1024 decode       2 flash kvcache (padded to 1 rows)             23.2   0.00e+00
+   2   1024 decode       2 flash kvcache, graph                         21.2        nan
+   2   1024 decode       2 paged_attention 1 split                      77.8   9.77e-04
+   2   1024 decode       2 paged_attention 1 split, graph               41.7        nan
+   2   1024 decode       2 paged_attention 3 splits                    165.8   9.77e-04
+   2   1024 decode       2 paged_attention 3 splits, graph              24.7        nan
+   2   1024 uniform     10 flash varlen (packed, eager)                 48.3   0.00e+00
+   2   1024 uniform     10 flash kvcache (padded to 5 rows)             39.6   9.77e-04
+   2   1024 uniform     10 flash kvcache, graph                         37.6        nan
+   2   1024 uniform     10 paged_attention 1 split                      45.6   9.77e-04
+   2   1024 uniform     10 paged_attention 1 split, graph               44.6        nan
+   2   1024 uniform     10 paged_attention 3 splits                     89.8   9.77e-04
+   2   1024 uniform     10 paged_attention 3 splits, graph              27.8        nan
+   2   1024 ragged       3 flash varlen (packed, eager)                 48.2   0.00e+00
+   2   1024 ragged       3 flash kvcache (padded to 2 rows)             37.8   9.77e-04
+   2   1024 ragged       3 flash kvcache, graph                         36.3        nan
+   2   1024 ragged       3 paged_attention 1 split                      44.5   9.77e-04
+   2   1024 ragged       3 paged_attention 1 split, graph               38.4        nan
+   2   1024 ragged       3 paged_attention 3 splits                     89.7   9.77e-04
+   2   1024 ragged       3 paged_attention 3 splits, graph              23.8        nan
+   2   4096 decode       2 flash varlen (packed, eager)                 98.8   0.00e+00
+   2   4096 decode       2 flash kvcache (padded to 1 rows)             68.4   0.00e+00
+   2   4096 decode       2 flash kvcache, graph                         66.5        nan
+   2   4096 decode       2 paged_attention 1 split                     165.9   4.88e-04
+   2   4096 decode       2 paged_attention 1 split, graph              164.8        nan
+   2   4096 decode       2 paged_attention 4 splits                     89.3   4.88e-04
+   2   4096 decode       2 paged_attention 4 splits, graph              62.6        nan
+   2   4096 uniform     10 flash varlen (packed, eager)                111.5   0.00e+00
+   2   4096 uniform     10 flash kvcache (padded to 5 rows)            112.8   4.88e-04
+   2   4096 uniform     10 flash kvcache, graph                        111.6        nan
+   2   4096 uniform     10 paged_attention 1 split                     167.1   4.88e-04
+   2   4096 uniform     10 paged_attention 1 split, graph              164.9        nan
+   2   4096 uniform     10 paged_attention 4 splits                     89.9   4.88e-04
+   2   4096 uniform     10 paged_attention 4 splits, graph              62.3        nan
+   2   4096 ragged       5 flash varlen (packed, eager)                107.9   0.00e+00
+   2   4096 ragged       5 flash kvcache (padded to 4 rows)            112.3   4.88e-04
+   2   4096 ragged       5 flash kvcache, graph                        111.3        nan
+   2   4096 ragged       5 paged_attention 1 split                     161.5   4.88e-04
+   2   4096 ragged       5 paged_attention 1 split, graph              160.3        nan
+   2   4096 ragged       5 paged_attention 4 splits                     90.7   4.88e-04
+   2   4096 ragged       5 paged_attention 4 splits, graph              60.9        nan
+   4   1024 decode       4 flash varlen (packed, eager)                147.8   0.00e+00
+   4   1024 decode       4 flash kvcache (padded to 1 rows)             35.8   0.00e+00
+   4   1024 decode       4 flash kvcache, graph                         31.8        nan
+   4   1024 decode       4 paged_attention 1 split                      44.5   9.77e-04
+   4   1024 decode       4 paged_attention 1 split, graph               43.2        nan
+   4   1024 decode       4 paged_attention 2 splits                     90.7   9.77e-04
+   4   1024 decode       4 paged_attention 2 splits, graph              35.4        nan
+   4   1024 uniform     20 flash varlen (packed, eager)                 58.0   0.00e+00
+   4   1024 uniform     20 flash kvcache (padded to 5 rows)             57.5   0.00e+00
+   4   1024 uniform     20 flash kvcache, graph                         56.5        nan
+   4   1024 uniform     20 paged_attention 1 split                      47.1   9.77e-04
+   4   1024 uniform     20 paged_attention 1 split, graph               46.0        nan
+   4   1024 uniform     20 paged_attention 2 splits                     93.4   9.77e-04
+   4   1024 uniform     20 paged_attention 2 splits, graph              35.7        nan
+   4   1024 ragged      13 flash varlen (packed, eager)                 57.8   0.00e+00
+   4   1024 ragged      13 flash kvcache (padded to 4 rows)             57.1   0.00e+00
+   4   1024 ragged      13 flash kvcache, graph                         56.7        nan
+   4   1024 ragged      13 paged_attention 1 split                      47.4   9.77e-04
+   4   1024 ragged      13 paged_attention 1 split, graph               45.8        nan
+   4   1024 ragged      13 paged_attention 2 splits                     87.7   9.77e-04
+   4   1024 ragged      13 paged_attention 2 splits, graph              36.0        nan
+   4   4096 decode       4 flash varlen (packed, eager)                121.6   0.00e+00
+   4   4096 decode       4 flash kvcache (padded to 1 rows)            109.4   0.00e+00
+   4   4096 decode       4 flash kvcache, graph                        107.5        nan
+   4   4096 decode       4 paged_attention 1 split                     169.1   4.88e-04
+   4   4096 decode       4 paged_attention 1 split, graph              166.7        nan
+   4   4096 decode       4 paged_attention 2 splits                    111.7   4.88e-04
+   4   4096 decode       4 paged_attention 2 splits, graph             109.9        nan
+   4   4096 uniform     20 flash varlen (packed, eager)                217.1   0.00e+00
+   4   4096 uniform     20 flash kvcache (padded to 5 rows)            216.0   4.88e-04
+   4   4096 uniform     20 flash kvcache, graph                        201.5        nan
+   4   4096 uniform     20 paged_attention 1 split                     182.0   4.88e-04
+   4   4096 uniform     20 paged_attention 1 split, graph              165.1        nan
+   4   4096 uniform     20 paged_attention 2 splits                    111.0   4.88e-04
+   4   4096 uniform     20 paged_attention 2 splits, graph             109.0        nan
+   4   4096 ragged      14 flash varlen (packed, eager)                213.0   0.00e+00
+   4   4096 ragged      14 flash kvcache (padded to 5 rows)            226.4   4.88e-04
+   4   4096 ragged      14 flash kvcache, graph                        200.5        nan
+   4   4096 ragged      14 paged_attention 1 split                     167.7   4.88e-04
+   4   4096 ragged      14 paged_attention 1 split, graph              163.5        nan
+   4   4096 ragged      14 paged_attention 2 splits                    109.8   4.88e-04
+   4   4096 ragged      14 paged_attention 2 splits, graph             107.9        nan
+   8   1024 decode       8 flash varlen (packed, eager)                125.5   0.00e+00
+   8   1024 decode       8 flash kvcache (padded to 1 rows)             56.9   0.00e+00
+   8   1024 decode       8 flash kvcache, graph                         54.7        nan
+   8   1024 decode       8 paged_attention 1 split                      54.5   9.77e-04
+   8   1024 decode       8 paged_attention 1 split, graph               53.5        nan
+   8   1024 uniform     40 flash varlen (packed, eager)                109.0   0.00e+00
+   8   1024 uniform     40 flash kvcache (padded to 5 rows)            107.6   0.00e+00
+   8   1024 uniform     40 flash kvcache, graph                        107.8        nan
+   8   1024 uniform     40 paged_attention 1 split                      54.9   1.95e-03
+   8   1024 uniform     40 paged_attention 1 split, graph               53.9        nan
+   8   1024 ragged      25 flash varlen (packed, eager)                108.2   0.00e+00
+   8   1024 ragged      25 flash kvcache (padded to 5 rows)            107.3   0.00e+00
+   8   1024 ragged      25 flash kvcache, graph                        107.4        nan
+   8   1024 ragged      25 paged_attention 1 split                      54.5   1.95e-03
+   8   1024 ragged      25 paged_attention 1 split, graph               53.2        nan
+   8   4096 decode       8 flash varlen (packed, eager)                224.2   0.00e+00
+   8   4096 decode       8 flash kvcache (padded to 1 rows)            212.4   0.00e+00
+   8   4096 decode       8 flash kvcache, graph                        209.5        nan
+   8   4096 decode       8 paged_attention 1 split                     203.7   4.88e-04
+   8   4096 decode       8 paged_attention 1 split, graph              202.3        nan
+   8   4096 uniform     40 flash varlen (packed, eager)                445.1   0.00e+00
+   8   4096 uniform     40 flash kvcache (padded to 5 rows)            556.7   0.00e+00
+   8   4096 uniform     40 flash kvcache, graph                        455.1        nan
+   8   4096 uniform     40 paged_attention 1 split                     217.0   4.88e-04
+   8   4096 uniform     40 paged_attention 1 split, graph              202.1        nan
+   8   4096 ragged      26 flash varlen (packed, eager)                453.7   0.00e+00
+   8   4096 ragged      26 flash kvcache (padded to 5 rows)            572.6   0.00e+00
+   8   4096 ragged      26 flash kvcache, graph                        455.6        nan
+   8   4096 ragged      26 paged_attention 1 split                     220.4   4.88e-04
+   8   4096 ragged      26 paged_attention 1 split, graph              202.5        nan

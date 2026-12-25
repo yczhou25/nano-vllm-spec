@@ -1,0 +1,64 @@
+# Job 1810925, 2026-12-23 02:01-03:04 UTC, 1x A40 (gpu-a40-1, as jobs 1772843 and 1809659), code 101eb30, 63 min.
+# 1. Per-sequence k on mixed batches with the Qwen3-0.6B draft model (K=4, threshold 0.2): the batch-wide switch (*_thr)
+#    against per-sequence k in the pad, varlen and graph (23aec0a: paged_attention + CUDA graphs) ragged modes.
+# 2. Async scheduling on edit batch 32, 64 prompts: the async baseline next to sync / async n-gram k=4; *_prof: one batch of
+#    32 under torch.profiler (--profile 25), then a timed run of those 32 prompts.
+# 3. Cost-aware k with no probe backoff at k=0 (89a2f64), chat batch 32 with the EAGLE-3 head, and the per-step trace.
+# Qwen3-8B target, bf16, max_model_len 4096, TORCH_LOGS=recompiles. Job script cluster/nanovllm-kcost5-a40.sbatch; rows as in
+# qwen3-8b-a40-kcost2.txt (k_steps of a per-sequence row count sequence-steps). bench_attention at batch 1-8 is in
+# qwen3-8b-a40-paged-attention.txt.
+# GPU tests: the model tests on Qwen3-0.6B (the two graph ragged modes included) 64 passed, 74 skipped; n-gram on the GPU and
+# paged_attention 33 passed.
+mixed8_base workload=mixed drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=8 T=0.0 sampled_drafts=1 tokens=7130 time=29.50s throughput=241.7tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+mixed8_draft_thr workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=8 T=0.0 sampled_drafts=1 tokens=7116 time=22.03s throughput=323.1tok/s acceptance=0.582 acc_pos=0.76,0.61,0.51,0.44 k_steps=0,0,0,64,372 ragged=0.00 capped=0.00 recompiles=17
+mixed8_draft_perseq_pad workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=1 ragged_mode=pad batch=8 T=0.0 sampled_drafts=1 tokens=7115 time=24.93s throughput=285.4tok/s acceptance=0.637 acc_pos=0.73,0.60,0.56,0.62 k_steps=0,119,513,538,1181 ragged=0.74 capped=0.00 recompiles=17
+mixed8_draft_perseq_varlen workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=1 ragged_mode=varlen batch=8 T=0.0 sampled_drafts=1 tokens=7123 time=29.02s throughput=245.4tok/s acceptance=0.639 acc_pos=0.73,0.60,0.57,0.62 k_steps=0,182,525,478,1194 ragged=0.81 capped=0.00 recompiles=17
+mixed8_draft_perseq_graph workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=1 ragged_mode=graph batch=8 T=0.0 sampled_drafts=1 tokens=7128 time=23.76s throughput=300.1tok/s acceptance=0.642 acc_pos=0.74,0.60,0.59,0.60 k_steps=0,0,818,215,1299 ragged=0.69 capped=0.00 recompiles=17
+mixed32_base workload=mixed drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=28500 time=37.49s throughput=760.3tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+mixed32_draft_thr workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=28382 time=37.89s throughput=749.1tok/s acceptance=0.576 acc_pos=0.75,0.60,0.50,0.44 k_steps=0,0,1,133,332 ragged=0.00 capped=0.00 recompiles=17
+mixed32_draft_perseq_pad workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=1 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=28424 time=41.59s throughput=683.5tok/s acceptance=0.634 acc_pos=0.73,0.60,0.56,0.61 k_steps=0,532,2121,2019,4786 ragged=0.70 capped=0.00 recompiles=17
+mixed32_draft_perseq_varlen workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=1 ragged_mode=varlen batch=32 T=0.0 sampled_drafts=1 tokens=28480 time=42.09s throughput=676.7tok/s acceptance=0.643 acc_pos=0.74,0.60,0.58,0.62 k_steps=0,784,2201,1820,4720 ragged=0.76 capped=0.00 recompiles=17
+mixed32_draft_perseq_graph workload=mixed drafter=model k=4 async=0 disable_by=None min_acc=0.2 k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=1 ragged_mode=graph batch=32 T=0.0 sampled_drafts=1 tokens=28518 time=37.40s throughput=762.5tok/s acceptance=0.649 acc_pos=0.75,0.61,0.59,0.61 k_steps=0,572,2724,1306,4864 ragged=0.74 capped=0.00 recompiles=17
+edit32_base workload=edit drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=25110 time=39.21s throughput=640.5tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+edit32_async_base workload=edit drafter=none k=0 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=25111 time=40.43s throughput=621.1tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+edit32_ngram_k4 workload=edit drafter=ngram k=4 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=25099 time=29.56s throughput=849.1tok/s acceptance=0.527 acc_pos=0.59,0.53,0.51,0.48 k_steps=0,0,0,0,406 ragged=0.00 capped=0.00 recompiles=6
+edit32_async_ngram_k4 workload=edit drafter=ngram k=4 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=25101 time=31.47s throughput=797.5tok/s acceptance=0.527 acc_pos=0.59,0.53,0.51,0.48 k_steps=0,0,0,0,406 ragged=0.00 capped=0.00 recompiles=6
+edit32_ngram_k4_prof workload=edit drafter=ngram k=4 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=12460 time=13.54s throughput=920.5tok/s acceptance=0.527 acc_pos=0.59,0.53,0.51,0.48 k_steps=0,0,0,0,203 ragged=0.00 capped=0.00 recompiles=6
+edit32_async_ngram_k4_prof workload=edit drafter=ngram k=4 async=1 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=12460 time=13.46s throughput=925.5tok/s acceptance=0.527 acc_pos=0.59,0.53,0.51,0.48 k_steps=0,0,0,0,203 ragged=0.00 capped=0.00 recompiles=6
+chat32_base workload=chat drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31064 time=30.68s throughput=1012.6tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+chat32_eagle_k3 workload=chat drafter=eagle3 k=3 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31088 time=24.28s throughput=1280.4tok/s acceptance=0.397 acc_pos=0.62,0.37,0.20 k_steps=0,0,0,532 ragged=0.00 capped=0.00 recompiles=15
+chat32_eagle_cost workload=chat drafter=eagle3 k=4 async=0 disable_by=None min_acc=None k_by_cost=1 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31088 time=24.28s throughput=1280.2tok/s acceptance=0.390 acc_pos=0.61,0.37,0.19,0.08 k_steps=2,4,2,490,14 ragged=0.00 capped=0.00 recompiles=16
+chat32_eagle_cost step_ms bucket=8 k0=- k1=29.1+0.822/2@4.2k k2=30.1+0.822/1@0.0k k3=32.3+0.822/10@2.1k k4=35.7+0.822/1@4.2k
+chat32_eagle_cost step_ms bucket=16 k0=- k1=- k2=- k3=32.9+0.996/32@6.2k k4=37.8+0.996/1@6.0k
+chat32_eagle_cost step_ms bucket=32 k0=27.2+1.040/2@1.4k k1=34.6+1.040/3@1.4k k2=39.0+1.040/2@1.2k k3=36.8+1.040/32@9.9k k4=53.1+1.040/11@11.2k
+chat32_base_again workload=chat drafter=none k=0 async=0 disable_by=None min_acc=None k_by_cost=0 probe=16 probe_max=64 margin=0.02 borrow=1 stale_times=1 triton_rejection=1 per_seq=0 ragged_mode=pad batch=32 T=0.0 sampled_drafts=1 tokens=31064 time=30.66s throughput=1013.3tok/s acceptance=0.000 acc_pos= k_steps=1022 ragged=0.00 capped=0.00 recompiles=11
+
+# Per-step trace (Scheduler.k_trace) of the cost-aware row: k per decode step as runs (k x steps), and step times by k
+# (b<=8 / b>8: batch size), as summarized on the cluster by summarize_results.py.
+chat32_eagle_cost: steps=512 k_hist={0: 2, 1: 4, 2: 2, 3: 490, 4: 14} probes=9 chosen=503
+  k runs: 4x3 3x2 2x2 1x2 0x2 1x1 3x1 4x1 3x16 4x1 3x32 4x1 3x64 4x1 3x64 4x1 3x57 4x1 1x1 3x15 4x1 3x32 4x1 3x64 4x1 3x64 4x1 3x64 4x1 3x15
+  times: b<=8 k1: n=1 mean=32.54ms; b<=8 k3: n=10 mean=35.26ms; b<=8 k4: n=1 mean=39.18ms; b>8 k0: n=2 mean=28.96ms; b>8 k1: n=3 mean=36.04ms; b>8 k2: n=2 mean=40.37ms; b>8 k3: n=479 mean=46.08ms; b>8 k4: n=12 mean=57.09ms
+mixed32_draft_thr: steps=466 k runs: 4x171 3x16 4x1 3x16 4x1 3x16 4x4 3x16 4x151 3x16 4x1 3x16 4x1 3x16 4x1 3x16 4x1 3x5 2x1
+mixed8_draft_thr: steps=436 k runs: 4x165 3x16 4x20 3x16 4x1 3x16 4x1 3x16 4x185
+
+# Profiles (one batch of 32 edit prompts, n-gram k=4; CUDA time per call, sync -> async): prefill GEMM (972 calls)
+# 3.011 -> 4.290 ms, prefill attention (flash varlen, 72) 1.463 -> 2.113 ms, prefill RMSNorm (290) 311 -> 472 us,
+# prefill SiLU (72) 0.99 -> 1.49 ms; decode GEMMs (5256 / 10512 calls) 579 -> 586 / 222 -> 224 us; decode attention
+# (flash splitkv, 6372 / 6336) 619 -> 704 us. Self CPU: sync 97% cudaMemcpyAsync (waiting on the GPU), async 94%
+# cudaEventSynchronize; kernel launches 1300 -> 23610 (the n-gram lookup runs eagerly on the GPU).
+
+# T=0 outputs (requests that differ, first differing token: min / median)
+chat32_base vs chat32_base_again: 0/64
+chat32_base vs chat32_eagle_k3: 64/64, 34 / 102
+chat32_eagle_k3 vs chat32_eagle_cost: 64/64, 35 / 102
+edit32_base vs edit32_async_base: 3/64, 114 / 140
+edit32_base vs edit32_ngram_k4: 13/64, 45 / 114
+edit32_ngram_k4 vs edit32_async_ngram_k4: 2/64, 473 / 493
+mixed8_base vs mixed8_draft_thr: 7/16, 34 / 44
+mixed8_draft_thr vs mixed8_draft_perseq_pad: 9/16, 35 / 176
+mixed8_draft_perseq_pad vs mixed8_draft_perseq_varlen: 9/16, 34 / 176
+mixed8_draft_perseq_pad vs mixed8_draft_perseq_graph: 11/16, 34 / 50
+mixed32_base vs mixed32_draft_thr: 37/64, 35 / 109
+mixed32_draft_thr vs mixed32_draft_perseq_pad: 24/64, 35 / 208
+mixed32_draft_perseq_pad vs mixed32_draft_perseq_varlen: 32/64, 37 / 114
+mixed32_draft_perseq_pad vs mixed32_draft_perseq_graph: 33/64, 35 / 62
