@@ -28,6 +28,7 @@ from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.ngram import NgramHistory, NgramProposer
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
+from nanovllm.layers.paged_attention import num_splits_for
 from nanovllm.layers.sampler import DraftSampler, RejectionSampler, accepted_token_ids
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.utils.context import get_context, set_context, reset_context
@@ -101,6 +102,8 @@ def make_runner(block_size, world_size=1, rank=0, num_speculative_tokens=0):
     runner.draft_inputs = None
     runner.draft_layout = runner.sampler_layout = None
     runner.ragged_mode = "varlen"
+    runner.paged_verify = False    # speculative_verify_attention="paged" (see make_engine)
+    runner.scratch_row = False
     runner.sampled_drafts = True    # a draft model samples its drafts and keeps their logits (see propose)
     runner.draft_logits = runner.draft_log_norms = None
     runner.draft_sampler = DraftSampler()
@@ -113,7 +116,7 @@ def make_runner(block_size, world_size=1, rank=0, num_speculative_tokens=0):
 
 def make_engine(num_blocks, block_size, max_num_seqs, max_num_batched_tokens, async_scheduling=False, num_speculative_tokens=0, draft_model=False,
                 speculative_disable_by_batch_size=None, speculative_min_acceptance=None, speculative_per_sequence=False, speculative_ragged="pad",
-                speculative_sampled_drafts=True, eagle=False, speculative_k_by_cost=False):
+                speculative_sampled_drafts=True, eagle=False, speculative_k_by_cost=False, speculative_verify_attention="flash"):
     engine = LLMEngine.__new__(LLMEngine)
     engine.scheduler = Scheduler(make_config(num_blocks, block_size, max_num_seqs, max_num_batched_tokens,
                                              num_speculative_tokens=num_speculative_tokens, draft_model=draft_model,
@@ -127,6 +130,7 @@ def make_engine(num_blocks, block_size, max_num_seqs, max_num_batched_tokens, as
         model.runner.ngram_on_device = True
         model.runner.ngram_history = NgramHistory(max_num_seqs, num_blocks * block_size + 1 + num_speculative_tokens, device=DEVICE)
     engine.model_runner.runner.ragged_mode = speculative_ragged
+    engine.model_runner.runner.paged_verify = speculative_verify_attention == "paged" and num_speculative_tokens > 0
     engine.model_runner.runner.sampled_drafts = speculative_sampled_drafts
     engine.async_scheduling = async_scheduling
     engine.pending = None
@@ -786,11 +790,26 @@ class FakeModel:
         on_device = self.draft_kv is not None or self.runner.ngram_on_device    # drafts written on the GPU, by the draft layout
         if len(ids) != n + (ragged and not pad and on_device) or len(slots) != n:    # a varlen ragged batch with drafts written on the GPU has a scratch row
             raise Violation(f"{len(ids)} decode inputs and {len(slots)} slots for {len(seqs)} seqs with {qs} tokens each")
+        if self.runner.scratch_row != (ragged and not pad and on_device):    # the row decode_logits leaves out
+            raise Violation(f"scratch_row {self.runner.scratch_row} for {qs} tokens per sequence in the {self.runner.ragged_mode} mode")
         # A ragged batch in the varlen mode runs the varlen attention: it carries the query and key
         # offsets, and the rejection sampler's layout; a uniform or padded one must not, so that it
-        # takes the CUDA graphs (a padded one carries the sampler's layout only).
-        if (not ragged or pad) and (meta["cu_seqlens_q"] is not None or meta["max_query_rows"]) or not ragged and meta["sampler_layout"] is not None:
-            raise Violation("a uniform or padded decode batch carries varlen or ragged sampler inputs")
+        # takes the CUDA graphs (a padded one carries the sampler's layout only). With
+        # speculative_verify_attention="paged" a uniform or padded step with drafts runs
+        # paged_attention instead: q rows per sequence in equal steps, K + 1 the kernel's constant,
+        # its keys in the splits num_splits_for gives the batch at its longest context (a bound from
+        # the CPU side, at most K more with tokens in flight).
+        if self.runner.paged_verify and q > 1 and (not ragged or pad):
+            longest = max(context_lens)
+            splits = (num_splits_for(len(seqs), self.runner.num_kv_heads, longest), num_splits_for(len(seqs), self.runner.num_kv_heads, longest + K))
+            if (meta["cu_seqlens_q"] != [i * q for i in range(len(seqs) + 1)] or meta["cu_seqlens_k"] is not None or meta["max_query_rows"] != 1 + K
+                    or not splits[0] <= meta["num_splits"] <= splits[1]):
+                raise Violation(f"a uniform or padded step with drafts and paged attention has cu_seqlens_q={meta['cu_seqlens_q']} cu_seqlens_k={meta['cu_seqlens_k']} "
+                                f"max_query_rows={meta['max_query_rows']} num_splits={meta['num_splits']} for {len(seqs)} seqs with {q} rows and contexts {context_lens}")
+        elif (not ragged or pad) and (meta["cu_seqlens_q"] is not None or meta["max_query_rows"]):
+            raise Violation("a uniform or padded decode batch carries varlen or paged attention inputs")
+        if not ragged and meta["sampler_layout"] is not None:
+            raise Violation("a uniform decode batch carries ragged sampler inputs")
         # In the "graph" mode a ragged batch runs paged_attention: up to K + 1 rows per sequence
         # (the kernel's constant, the same in every step and graph), its keys in a few splits.
         paged = ragged and self.runner.ragged_mode == "graph"
@@ -1141,7 +1160,8 @@ def run_random_case(seed, async_scheduling=False, num_speculative_tokens=0, draf
                          speculative_disable_by_batch_size=rng.randint(1, 3) if adaptive else None,
                          speculative_min_acceptance=rng.choice([0.2, 0.5, 0.8]) if acceptance else None, speculative_per_sequence=per_sequence,
                          speculative_ragged=rng.choice(["varlen", "pad", "graph"]) if per_sequence else "varlen",
-                         speculative_sampled_drafts=rng.random() < 0.7, eagle=eagle, speculative_k_by_cost=k_by_cost)
+                         speculative_sampled_drafts=rng.random() < 0.7, eagle=eagle, speculative_k_by_cost=k_by_cost,
+                         speculative_verify_attention=random.Random(-seed).choice(["flash", "paged"]))
     if acceptance or k_by_cost:
         set_acceptance_switch(engine, rng)
     if k_by_cost:
@@ -1167,7 +1187,8 @@ def run_random_case_block_256(seed, async_scheduling=False, num_speculative_toke
                          speculative_disable_by_batch_size=rng.randint(1, 3) if adaptive else None,
                          speculative_min_acceptance=rng.choice([0.2, 0.5, 0.8]) if acceptance else None, speculative_per_sequence=per_sequence,
                          speculative_ragged=rng.choice(["varlen", "pad", "graph"]) if per_sequence else "varlen",
-                         speculative_sampled_drafts=rng.random() < 0.7, eagle=eagle, speculative_k_by_cost=k_by_cost)
+                         speculative_sampled_drafts=rng.random() < 0.7, eagle=eagle, speculative_k_by_cost=k_by_cost,
+                         speculative_verify_attention=random.Random(-seed).choice(["flash", "paged"]))
     if acceptance or k_by_cost:
         set_acceptance_switch(engine, rng)
     if k_by_cost:

@@ -14,8 +14,10 @@ from typing import ClassVar
 
 import pytest
 import torch
+from engine_sim import make_runner as make_sim_runner
 
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.sequence import Sequence
 from nanovllm.layers.paged_attention import num_splits_for
 from nanovllm.utils.context import get_context, reset_context, set_context
 
@@ -102,12 +104,13 @@ def fake_capture(graph, pool=None):
         FakeGraph.capturing = None
 
 
-def make_runner(monkeypatch, layer, k, max_bs=8, max_blocks=12):
+def make_runner(monkeypatch, layer, k, max_bs=8, max_blocks=12, paged_verify=False):
     monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeGraph)
     monkeypatch.setattr(torch.cuda, "graph", fake_capture)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     runner = ModelRunner.__new__(ModelRunner)
     runner.num_speculative_tokens = k
+    runner.paged_verify = paged_verify    # speculative_verify_attention="paged": uniform steps with drafts take these graphs too
     runner.num_kv_heads = KV_HEADS
     runner.config = type("Config", (), {"max_model_len": max_blocks * PAGE})()
     runner.graph_bs = [1, 2, 4, 8][:[1, 2, 4, 8].index(max_bs) + 1]
@@ -127,6 +130,28 @@ def make_runner(monkeypatch, layer, k, max_bs=8, max_blocks=12):
     runner.graphs = {}    # the uniform batches' graphs: not used here, but their presence turns the graphs on
     runner.ragged_graphs = {rows: runner.capture_graphs(recording, runner.graph_vars["outputs"], rows, ragged=True) for rows in range(1, k + 2)}
     return runner
+
+
+def uniform_batch(rng, bs, q, num_blocks):
+    """A uniform decode step's slots, context lengths, block tables and inputs: bs sequences with q
+    rows each (the newest token and q - 1 drafts), the last q positions of each context."""
+    blocks = list(range(num_blocks))
+    rng.shuffle(blocks)
+    context_lens, slots, positions, block_tables = [], [], [], []
+    for _ in range(bs):
+        context_len = rng.randint(q, 4 * PAGE)
+        table = [blocks.pop() for _ in range(-(-context_len // PAGE))]
+        block_tables.append(table + [0] * (4 - len(table)))
+        context_lens.append(context_len)
+        for position in range(context_len - q, context_len):
+            positions.append(position)
+            slots.append(table[position // PAGE] * PAGE + position % PAGE)
+
+    def tensor(values, dtype=torch.int32):
+        return torch.tensor(values, dtype=dtype, device=DEVICE)
+
+    input_ids = tensor([rng.randrange(VOCAB) for _ in range(bs * q)], torch.int64)
+    return tensor(slots), tensor(context_lens), tensor(block_tables), input_ids, tensor(positions, torch.int64)
 
 
 def ragged_batch(rng, k, max_bs, num_blocks):
@@ -240,3 +265,139 @@ def test_the_attention_layer_takes_the_kernel_the_context_names(monkeypatch):
     out = layer(input_ids, positions)    # "graph" mode
     reset_context()
     assert calls == ["varlen", "kvcache", ("paged", (4, 3))] and out.shape == (input_ids.size(0), HEADS * HEAD_DIM)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_uniform_step_with_drafts_runs_paged_attention_from_its_graph(monkeypatch, seed):
+    """speculative_verify_attention="paged": set_decode_context gives a step whose sequences all
+    have q > 1 rows the paged context (q rows each, in equal steps of cu_seqlens_q), and run_model
+    replays the paged_attention graph that holds it, a batch of one sequence included; rows and KV
+    writes as the eager run."""
+    rng = random.Random(seed)
+    k, max_bs, num_blocks = 3, 8, 40
+    graph_layer, eager_layer = Layer(num_blocks, seed), Layer(num_blocks, seed)
+    runner = make_runner(monkeypatch, graph_layer, k, paged_verify=True)
+    eager_layer.attn.k_cache, eager_layer.attn.v_cache = graph_layer.attn.k_cache.clone(), graph_layer.attn.v_cache.clone()
+    sizes = [(1, k + 1)] + [(rng.randint(1, max_bs), rng.randint(2, k + 1)) for _ in range(3)]
+    for bs, q in sizes:
+        slots, context_lens, block_tables, input_ids, positions = uniform_batch(rng, bs, q, num_blocks)
+        runner.set_decode_context(slots, context_lens, block_tables, q, max(context_lens.tolist()))
+        context = get_context()
+        assert context.cu_seqlens_q.tolist() == [i * q for i in range(bs + 1)] and context.cu_seqlens_q.dtype == torch.int32
+        assert context.max_query_rows == k + 1 and context.num_splits == num_splits_for(bs, KV_HEADS, max(context_lens.tolist()))
+        assert not context.is_prefill and context.cu_seqlens_k is None
+        expected = eager_layer(input_ids, positions)
+        FakeGraph.replayed.clear()
+        got = runner.run_model(input_ids, positions, False)
+        reset_context()
+        rows = runner.ragged_graph_rows(bs, bs * q)
+        assert 2 <= rows <= q
+        assert FakeGraph.replayed == [runner.ragged_graphs[rows][runner.graph_batch_size(bs)]]
+        graph_vars = runner.graph_vars
+        assert (graph_vars["cu_seqlens_q"][bs:] == bs * q).all() and (graph_vars["context_lens"][bs:] == 0).all()
+        torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(graph_layer.attn.k_cache, eager_layer.attn.k_cache)
+        torch.testing.assert_close(graph_layer.attn.v_cache, eager_layer.attn.v_cache)
+
+
+def test_the_paged_context_is_for_steps_with_drafts_and_only_when_asked(monkeypatch):
+    rng = random.Random(3)
+    slots, context_lens, block_tables, _, _ = uniform_batch(rng, 4, 1, 30)
+    for paged_verify, rows, paged in ((True, 1, False), (False, 3, False), (True, 3, True)):
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.num_speculative_tokens, runner.num_kv_heads, runner.paged_verify = 4, KV_HEADS, paged_verify
+        runner.set_decode_context(slots, context_lens, block_tables, rows, 4 * PAGE)
+        context = get_context()
+        assert (context.cu_seqlens_q is not None) == paged and context.max_query_rows == (5 if paged else 0)
+        assert context.slot_mapping is slots and context.context_lens is context_lens and context.block_tables is block_tables
+        reset_context()
+
+
+def test_paged_verify_captures_graphs_for_one_sequence_too(monkeypatch):
+    k = 2
+    runner = make_runner(monkeypatch, Layer(30), k, paged_verify=True)
+    for graphs in runner.ragged_graphs.values():
+        assert sorted(graphs) == [1, 2, 4, 8]
+
+
+def test_the_target_leaves_out_the_scratch_row_only(monkeypatch):
+    """decode_logits scores every input row but the scratch row a ragged batch with drafts
+    written on the GPU ends with (ModelRunner.scratch_row), whatever the context carries."""
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.draft_model, runner.ngram_on_device = None, False
+    scored = []
+    runner.run_model = lambda input_ids, positions, is_prefill: scored.append(input_ids.size(0)) or input_ids
+    seqs = [type("Seq", (), {"num_scheduled_tokens": 3})() for _ in range(2)]
+    for scratch_row, paged in ((True, False), (False, True), (False, False)):
+        def prepare(seqs, scratch_row=scratch_row, paged=paged):
+            runner.scratch_row = scratch_row
+            set_context(False, cu_seqlens_q=torch.tensor([0, 3, 6], dtype=torch.int32) if paged else None, max_query_rows=3 if paged else 0)
+            return torch.zeros(6 + scratch_row, dtype=torch.int64), torch.zeros(6 + scratch_row, dtype=torch.int64)
+        runner.prepare_decode = prepare
+        runner.decode_logits(seqs, False)
+        reset_context()
+    # A prefill after a step that had the scratch row: every row is a prompt token.
+    runner.prepare_prefill = lambda seqs: (torch.zeros(7, dtype=torch.int64), torch.zeros(7, dtype=torch.int64))
+    runner.scratch_row = True
+    runner.decode_logits(seqs, True)
+    assert scored == [6, 6, 6, 7]
+
+
+@pytest.mark.parametrize("ragged_mode", ["varlen", "graph", "pad"])
+def test_prepare_decode_marks_the_scratch_row_of_a_ragged_batch_with_drafts_on_the_device(ragged_mode):
+    """A ragged batch whose drafts propose writes on the device ends with a scratch row in the
+    varlen and graph modes (not when padded), and the next, uniform, step has none."""
+    block = 4
+    runner = make_sim_runner(block, num_speculative_tokens=3)
+    runner.draft_model = object()    # inputs prepared on the device, as with a draft model
+    runner.ragged_mode = ragged_mode
+    saved = Sequence.block_size
+    Sequence.block_size = block
+    try:
+        seqs = []
+        for i in range(3):
+            seq = Sequence(list(range(1, 9 + i)))
+            seq.block_table = [3 * i, 3 * i + 1, 3 * i + 2, 3 * i + 3][:-(-(len(seq) + 3) // block)]
+            seq.num_cached_tokens = seq.num_draft_cached_tokens = len(seq) - 1
+            seqs.append(seq)
+        for drafts, scratch in (([3, 1, 3], ragged_mode != "pad"), ([3, 3, 3], False)):
+            for seq, num in zip(seqs, drafts):
+                seq.num_scheduled_tokens = 1 + num
+            input_ids, _ = runner.prepare_decode(seqs)
+            rows = len(seqs) * 4 if ragged_mode == "pad" or not scratch else sum(drafts) + len(seqs)
+            assert runner.scratch_row == scratch and input_ids.size(0) == rows + scratch
+            reset_context()
+    finally:
+        Sequence.block_size = saved
+
+
+@pytest.mark.parametrize("on_device", [False, True])
+@pytest.mark.parametrize("ragged", [False, True])
+def test_prepare_decode_gives_a_step_with_drafts_the_paged_context(on_device, ragged):
+    """With paged_verify, prepare_decode (inputs on the host, n-gram; or on the device, a draft
+    model) gives a uniform step with drafts, or a ragged one padded to its most drafts, the paged
+    context: 1 + its most drafts rows per sequence, and splits for its longest context."""
+    block, k = 256, 3
+    runner = make_sim_runner(block, num_speculative_tokens=k)
+    runner.paged_verify, runner.ragged_mode = True, "pad"
+    if on_device:
+        runner.draft_model = object()
+    saved = Sequence.block_size
+    Sequence.block_size = block
+    try:
+        seqs, drafts = [], [1, 3, 3] if ragged else [2, 2, 2]
+        for i, (length, num) in enumerate(zip([300, 1100, 500], drafts)):
+            seq = Sequence([1 + (j * 7 + i) % 50 for j in range(length)])
+            seq.block_table = list(range(8 * i, 8 * i + 5))
+            seq.num_cached_tokens = seq.num_draft_cached_tokens = length - 1
+            seq.num_scheduled_tokens = 1 + num
+            seq.draft_token_ids = [5] * num
+            seqs.append(seq)
+        runner.prepare_decode(seqs)
+        context = get_context()
+        q = 1 + max(drafts)
+        assert context.cu_seqlens_q.tolist() == [0, q, 2 * q, 3 * q] and context.max_query_rows == k + 1
+        assert context.num_splits == num_splits_for(3, runner.num_kv_heads, 1100 + max(drafts)) > num_splits_for(3, runner.num_kv_heads, 300 + k)
+        reset_context()
+    finally:
+        Sequence.block_size = saved

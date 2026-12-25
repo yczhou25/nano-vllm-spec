@@ -49,13 +49,17 @@ class ModelRunner:
         self.draft_inputs = None      # the draft model's decode inputs, prepared with the target's
         self.ragged_mode = config.speculative_ragged    # how a ragged batch runs: "varlen", "pad" or "graph" (see prepare_decode)
         self.num_kv_heads = hf_config.num_key_value_heads // self.world_size    # the target's, on this rank (paged_attention's splits)
+        # A uniform decode step with drafts (1 + k rows per sequence) runs paged_attention, from the
+        # ragged batches' CUDA graphs (see set_decode_context); steps without drafts keep flash-attn.
+        self.paged_verify = config.speculative_verify_attention == "paged" and self.num_speculative_tokens > 0
+        self.scratch_row = False      # the decode inputs end with a row only propose writes to (a ragged batch in the "varlen" or "graph" mode with drafts written on the GPU)
         self.sampled_drafts = config.speculative_sampled_drafts    # a draft model samples its drafts (see propose), with the distributions kept for the sampler
         self.draft_logits = None      # (batch_size, k, vocab_size): the draft model's logits each draft was sampled from, in a step that sampled them
         self.draft_log_norms = None   # (batch_size, k): their log-sum-exp at the temperature (DraftSampler), with which the sampler reads q
         self.draft_layout = None      # where each sequence's drafts go in the decode inputs (see ragged_layout)
         self.sampler_layout = None    # the same for RejectionSampler, in a ragged batch only
         self.graphs = None            # CUDA graphs by decode batch size, once captured (see capture_cudagraph)
-        self.ragged_graphs = None     # the same for ragged batches in the "graph" mode, by rows per sequence rounded up
+        self.ragged_graphs = None     # graphs whose attention is paged_attention, by rows per sequence rounded up: ragged batches in the "graph" mode, and with paged_verify every step with drafts
         self.draft_graphs = None
         self.graph_pool = None
         # n-gram drafts with async scheduling: the newest tokens are only on the GPU, so the lookup
@@ -351,6 +355,7 @@ class ModelRunner:
 
     def prepare_decode(self, seqs: list[Sequence]):
         self.draft_layout = self.sampler_layout = None
+        self.scratch_row = False
         if self.draft_model is not None or self.ngram_on_device:
             return self.prepare_decode_with_draft_model(seqs)
         input_ids = []
@@ -381,6 +386,7 @@ class ModelRunner:
                 slot_mapping.append(seq.block_table[position // self.block_size] * self.block_size + position % self.block_size)
             context_lens.append(positions[-1] + 1)
             cu_seqlens_q.append(len(input_ids))
+        max_context_len = max(context_lens)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         if any(row >= 0 for row in inflight_rows):
             inflight_rows = torch.tensor(inflight_rows, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -395,8 +401,27 @@ class ModelRunner:
             if pad:
                 token_index, _, num_drafts_tensor = self.ragged_layout(num_drafts, pad=True)
                 self.sampler_layout = token_index.cuda(non_blocking=True), num_drafts_tensor.cuda(non_blocking=True)
-            set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+            self.set_decode_context(slot_mapping, context_lens, block_tables, 1 + max(num_drafts), max_context_len)
         return input_ids, positions
+
+    def set_decode_context(self, slot_mapping: torch.Tensor, context_lens: torch.Tensor, block_tables: torch.Tensor, rows: int, max_context_len: int):
+        """The context of a decode step whose sequences all have `rows` query rows: one, or 1 + k
+        with k drafts (a batch padded to its most drafts, "pad", counts as uniform). By default the
+        attention is flash-attn's fixed-width kernel. With paged_verify a step with drafts runs
+        paged_attention instead, its rows laid out by a cu_seqlens_q of equal steps, from the CUDA
+        graphs captured for ragged batches (see run_model): there flash-attn's time grows with the
+        rows per sequence (2.6x from 1 to 5 at batch 32 on the A40, job 1809659), while
+        paged_attention reads each key tile once for all of a KV head's rows (784 against 2294 us
+        per layer; 1.2-1.5x faster at batch 1, job 1810925). Steps with one row keep flash-attn,
+        as fast or faster there. max_context_len: a bound on the context lengths from the CPU side
+        (paged_attention's splits, when the step runs eagerly)."""
+        if rows > 1 and self.paged_verify:
+            bs = context_lens.size(0)
+            cu_seqlens_q = torch.arange(0, (bs + 1) * rows, rows, dtype=torch.int32, device=context_lens.device)
+            set_context(False, cu_seqlens_q=cu_seqlens_q, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables,
+                        max_query_rows=1 + self.num_speculative_tokens, num_splits=num_splits_for(bs, self.num_kv_heads, max_context_len))
+        else:
+            set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
 
     def set_ragged_context(self, seqs: list[Sequence], num_drafts: list[int], cu_seqlens_q: list[int], slot_mapping: torch.Tensor, context_lens: torch.Tensor, block_tables: torch.Tensor):
         """The context of a ragged decode batch (speculative_per_sequence) in the "varlen" or
@@ -516,7 +541,8 @@ class ModelRunner:
             self.draft_layout = token_index.cuda(non_blocking=True), write_index.cuda(non_blocking=True), num_drafts_tensor if ragged else None
             if ragged:
                 self.sampler_layout = self.draft_layout[0], num_drafts_tensor
-            set_context(False, slot_mapping=slot_mapping.view(-1), context_lens=context_lens, block_tables=block_tables)
+            max_context_len = max(len(seq) + seq.num_inflight + seq.num_scheduled_tokens - 1 for seq in seqs)
+            self.set_decode_context(slot_mapping.view(-1), context_lens, block_tables, k + 1, max_context_len)
             return input_ids.view(-1), positions.view(-1)
         # Ragged: keep each sequence's first 1 + num_drafts rows, and a scratch row at the end that
         # propose writes the drafts of the sequences without them to.
@@ -526,6 +552,7 @@ class ModelRunner:
         positions = torch.cat([positions.view(-1)[select], torch.zeros(1, dtype=torch.int64, device=device)])
         slot_mapping = torch.cat([slot_mapping.view(-1)[select], torch.full((1,), -1, dtype=torch.int32, device=device)])
         self.draft_layout = token_index.cuda(non_blocking=True), write_index.cuda(non_blocking=True), num_drafts_tensor
+        self.scratch_row = True
         cu_seqlens_q = [0]
         for num in num_drafts:
             cu_seqlens_q.append(cu_seqlens_q[-1] + 1 + num)
@@ -581,8 +608,10 @@ class ModelRunner:
         return next(x for x in self.graph_bs if x >= bs)
 
     def ragged_graph_rows(self, bs: int, n: int) -> int:
-        """Rows per sequence of the CUDA graph a ragged batch of bs sequences and n rows runs in the
-        "graph" mode: the graph of graph_batch_size(bs) sequences that has rows for n, 1 to K + 1."""
+        """Rows per sequence of the CUDA graph a batch of bs sequences and n rows runs in when its
+        attention is paged_attention (a ragged batch in the "graph" mode, or with paged_verify a
+        uniform one with drafts): the graph of graph_batch_size(bs) sequences that has rows for n,
+        1 to K + 1."""
         return -(-n // self.graph_batch_size(bs))
 
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
@@ -593,7 +622,7 @@ class ModelRunner:
             if context.cu_seqlens_q is None:
                 graphs = self.graphs[n // bs]    # tokens per sequence in this step
             elif context.max_query_rows and self.ragged_graphs is not None and bs <= self.graph_bs[-1]:
-                graphs = self.ragged_graphs[self.ragged_graph_rows(bs, n)]
+                graphs = self.ragged_graphs[self.ragged_graph_rows(bs, n)]    # paged_attention: a ragged batch, or with paged_verify one with drafts
             # else a ragged batch in the "varlen" mode: eagerly
             outputs = self.graph_vars["outputs"]
         return self.model.compute_logits(self.forward(self.model, graphs, outputs, input_ids, positions, is_prefill))
@@ -696,7 +725,7 @@ class ModelRunner:
             input_ids = self.propose(input_ids, positions, temperatures)
         elif self.ngram_on_device and k:
             input_ids = self.propose_ngram(seqs, input_ids)
-        n = input_ids.size(0) if get_context().cu_seqlens_q is None else sum(seq.num_scheduled_tokens for seq in seqs)    # a varlen ragged batch's inputs end with a scratch row
+        n = input_ids.size(0) - int(not is_prefill and self.scratch_row)    # the target does not score the scratch row
         logits = self.run_model(input_ids[:n], positions[:n], is_prefill)
         if self.draft_model is not None and is_prefill:    # fills the draft KV cache
             if self.eagle:
@@ -774,13 +803,14 @@ class ModelRunner:
                        ragged: bool = False) -> dict[int, torch.cuda.CUDAGraph]:
         """One graph per batch size for decode steps of q tokens per sequence. All graphs share
         the input buffers in graph_vars and the memory pool; they are replayed one at a time.
-        ragged: for ragged batches in the "graph" mode, bs * q rows that the sequences divide among
-        themselves by graph_vars["cu_seqlens_q"], paged_attention's (two sequences at least)."""
+        ragged: for batches whose attention is paged_attention, bs * q rows that the sequences
+        divide among themselves by graph_vars["cu_seqlens_q"]: ragged batches in the "graph" mode
+        (two sequences at least), and with paged_verify the uniform ones with drafts (one too)."""
         graph_vars = self.graph_vars
         input_ids, positions = graph_vars["input_ids"], graph_vars["positions"]
         graphs = {}
         for bs in reversed(self.graph_bs):
-            if ragged and bs == 1:
+            if ragged and bs == 1 and not self.paged_verify:
                 continue
             graph = torch.cuda.CUDAGraph()
             n = bs * q
@@ -819,16 +849,20 @@ class ModelRunner:
         )
         # Decode steps without drafts (a large batch) or with fewer of them (adaptive k, see
         # Scheduler.schedule) need their own graphs.
+        # With paged_verify the steps with drafts run the paged_attention graphs below instead.
         self.graphs = {}
         for q in self.decode_query_lengths():
-            self.graphs[q] = self.capture_graphs(self.model, self.graph_vars["outputs"], q)
+            if q == 1 or not self.paged_verify:
+                self.graphs[q] = self.capture_graphs(self.model, self.graph_vars["outputs"], q)
         self.ragged_graphs = None
-        if config.speculative_per_sequence and self.ragged_mode == "graph":
-            # Ragged batches in the "graph" mode: their rows over the graph's batch size, rounded
-            # up, 1 to K + 1 (see run_model); the cu_seqlens_q of up to max_bs sequences.
+        ragged = config.speculative_per_sequence and self.ragged_mode == "graph"
+        if ragged or self.paged_verify:
+            # Batches whose attention is paged_attention: their rows over the graph's batch size,
+            # rounded up (see run_model), 1 to K + 1 for a ragged batch, 2 to K + 1 for a uniform
+            # one with drafts; the cu_seqlens_q of up to max_bs sequences.
             self.graph_vars["cu_seqlens_q"] = torch.zeros(max_bs + 1, dtype=torch.int32, device="cuda")
             self.ragged_graphs = {}
-            for rows in range(1, 2 + self.num_speculative_tokens):
+            for rows in range(1 if ragged else 2, 2 + self.num_speculative_tokens):
                 self.ragged_graphs[rows] = self.capture_graphs(self.model, self.graph_vars["outputs"], rows, ragged=True)
         self.draft_graphs = {}
         if self.draft_model is not None and self.eagle:

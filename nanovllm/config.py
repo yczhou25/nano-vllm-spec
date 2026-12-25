@@ -32,6 +32,7 @@ class Config:
     speculative_per_sequence: bool = False    # with speculative_min_acceptance: a number of drafts per sequence, from its own acceptance rates
     speculative_k_by_cost: bool = False    # instead of a threshold: each decode step proposes the number of drafts (0 to K) with the most expected tokens per second, from the measured acceptance rates and the measured step time of each number of drafts at this batch size
     speculative_sampled_drafts: bool = True    # with a draft model: each draft is sampled from the draft's distribution at the sequence's temperature and verified with min(1, p/q) (exact speculative sampling); False: the draft's argmax, as the n-gram proposer (one-hot q)
+    speculative_verify_attention: str = "flash"    # the attention of a decode step with drafts, 1 + k query rows per sequence: "flash" (flash-attn's fixed-width kernel) or "paged" (paged_attention, every sequence's rows sharing each key tile, from the CUDA graphs of the "graph" ragged mode; steps without drafts keep flash-attn)
     speculative_ragged: str = "pad"    # how a batch with different numbers of drafts runs: "pad" (every sequence padded to the most drafts, fixed-width attention and CUDA graphs; faster except on a mixed batch of 32), "varlen" (a row per token, varlen attention, no CUDA graph) or "graph" (a row per token, paged_attention, CUDA graphs by batch size and rows per sequence rounded up)
     hf_config: AutoConfig | None = None
     draft_hf_config: AutoConfig | None = None
@@ -50,6 +51,7 @@ class Config:
         assert not self.speculative_k_by_cost or (self.num_speculative_tokens and self.speculative_min_acceptance is None), \
             "speculative_k_by_cost needs num_speculative_tokens and replaces speculative_min_acceptance"
         assert self.speculative_ragged in ("varlen", "pad", "graph")
+        assert self.speculative_verify_attention in ("flash", "paged")
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
         if self.speculative_model is not None:
